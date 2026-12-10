@@ -854,6 +854,56 @@ pub struct Ctx {
     /// A janela estava ativa no quadro anterior: usado para invalidar o cache de aparência
     /// quando a janela ganha foco, sem polling periódico de socket.
     pub was_window_active: bool,
+    /// Estados de animação por id de componente, interpolando 0.0..=1.0 com curva suave.
+    /// Entradas não referenciadas neste quadro são removidas após poucos quadros
+    /// (higiene de memória); enquanto houver alguma animando, `ticking` fica true.
+    pub anims: std::collections::HashMap<u64, AnimState>,
+}
+
+/// Estado de animação de um componente: interpola `from` para `to` com curva
+/// ease-out durante `duration`. Devolve 0.0..=1.0 via `amount()` e `animating()`
+/// é true enquanto não estabilizou.
+pub struct AnimState {
+    from: f32,
+    to: f32,
+    since: std::time::Instant,
+    duration: std::time::Duration,
+}
+
+impl AnimState {
+    /// Novo estado: começa em `from`, alvo `to`, duração dada.
+    pub fn new(from: f32, to: f32, duration: std::time::Duration) -> Self {
+        Self { from, to, since: std::time::Instant::now(), duration }
+    }
+
+    /// Força o valor alvo (usa quando o usuário muda a opção diretamente).
+    pub fn set_to(&mut self, to: f32) {
+        if (self.to - to).abs() > f32::EPSILON {
+            self.from = self.amount();
+            self.to = to;
+            self.since = std::time::Instant::now();
+        }
+    }
+
+    /// Define de/para explicitamente e reinicia a transição.
+    pub fn set_from_to(&mut self, from: f32, to: f32) {
+        if (self.from - from).abs() > f32::EPSILON || (self.to - to).abs() > f32::EPSILON {
+            self.from = from;
+            self.to = to;
+            self.since = std::time::Instant::now();
+        }
+    }
+
+    /// Valor atual 0.0..=1.0, com curva ease-out (rápido no começo, assenta devagar).
+    pub fn amount(&self) -> f32 {
+        let t = crate::motion::progress(self.since, self.duration).clamp(0.0, 1.0);
+        crate::motion::ease_out(t)
+    }
+
+    /// Ainda está na transição (precisa de outro quadro).
+    pub fn animating(&self) -> bool {
+        self.since.elapsed() < self.duration
+    }
 }
 
 /// O que o passe da tela principal deixou no `Ctx` e que um passe de outra tela não
@@ -959,12 +1009,23 @@ impl Ctx {
             glass_allowed: true,
             text_input: None,
             was_window_active: false,
+            anims: HashMap::new(),
         }
     }
 
     /// Vidro ligado para esta janela: a opção das Configurações e o compositor capaz.
     pub fn glass_enabled(&self) -> bool {
         self.glass_allowed && crate::control_client::panel_glass()
+    }
+
+    /// Obtém (ou cria) o estado de animação do componente `id`. O componente chama a
+    /// cada quadro, define `from`/`to` quando o valor muda e usa `amount()` para
+    /// interpolar. Enquanto alguma animação estiver ativa, `ticking` fica true e o
+    /// quadro é refeito; ao estabilizar, a entrada é removida e não há mais wake.
+    pub fn anim(&mut self, id: u64) -> &mut AnimState {
+        self.anims.entry(id).or_insert_with(|| {
+            AnimState::new(0.0, 1.0, crate::motion::CONTROL_SLIDE)
+        })
     }
 
     /// Começo do passe de outra tela (`screen`, índice em `screens`): guarda o estado
@@ -1139,6 +1200,11 @@ impl Ctx {
             }
         }
         self.ticking = !self.icon_pending.is_empty();
+        // Animações: remove as que estabilizaram (higiene de memória) e acorda o
+        // quadro enquanto alguma estiver animando. Sem animando, não há wake.
+        let animating = self.anims.values().any(|a| a.animating());
+        self.anims.retain(|_, a| a.animating());
+        self.ticking = self.ticking || animating || !self.anims.is_empty();
         self.memory.menu_drawn = false;
         self.memory.modal_drawn = false;
         self.overlay = None;
@@ -2577,6 +2643,10 @@ impl<'a> Ui<'a> {
         if r.clicked {
             *value = !*value;
             r.changed = true;
+            // Anima o knob de um lado para o outro com curva suave; acorda o quadro
+            // enquanto estiver transicionando e para de pedir quadros ao estabilizar.
+            let anim = self.ctx.anim(id);
+            anim.set_from_to(anim.amount(), if *value { 1.0 } else { 0.0 });
         }
         if !self.visible(rect) {
             return r;
@@ -2596,7 +2666,11 @@ impl<'a> Ui<'a> {
         // Botão branco em cápsula que estica enquanto é apertado (Tahoe).
         let pressed = self.ctx.memory.active == Some(id) && self.ctx.input.down;
         let kw = if pressed { 24.0 } else { 18.0 };
-        let kx = if *value { sx + 40.0 - 2.0 - kw } else { sx + 2.0 };
+        // Interpola a posição do knob com o progresso da animação (0 = esquerda,
+        // 1 = direita). Enquanto animando, pede outro quadro; ao estabilizar, para.
+        let anim = self.ctx.anim(id);
+        let p = anim.amount();
+        let kx = sx + 2.0 + p * (36.0 - kw);
         knob(self.canvas, (kx, sy + 2.0, kw, 18.0));
         r
     }
