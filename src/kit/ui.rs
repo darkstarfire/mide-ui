@@ -3564,6 +3564,148 @@ impl<'a> Ui<'a> {
         self.ctx.memory.modal_drawn = true;
     }
 
+
+    /// Folha modal deslizante do topo da janela (Tahoe `sheet`, raio 24): fundo
+    /// escurecido translúcido na janela pai, conteúdo via `add`. Fecha com `Esc` ou
+    /// clique fora. Devolve `true` enquanto aberta.
+    ///
+    /// ```ignore
+    /// if self.sheet_open {
+    ///     ui.sheet(&mut self.sheet_open, 500.0, |ui| {
+    ///         ui.title("Ajustes");
+    ///     });
+    /// }
+    /// ```
+    pub fn sheet(&mut self, open: &mut bool, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
+        if !*open {
+            return false;
+        }
+        let (ww, wh) = (self.ctx.window.0 as f32, self.ctx.window.1 as f32);
+        let id = self.ctx.id();
+        let anim = self.ctx.anim(id);
+        if !*open {
+            anim.set_to(0.0);
+        }
+        let p = anim.amount();
+        let h = 340.0_f32.min(wh * 0.8);
+        let y = -h + h * p;
+        if p > 0.01 {
+            let mut dim = Paint::default();
+            dim.set_color(color([0, 0, 0, (56.0 * p) as u8]));
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, ww, wh) {
+                self.canvas.fill_rect(r, &dim, crate::ui::draw::tf(), None);
+            }
+        }
+        let last = self.ctx.memory.modal_rect;
+        let pressed_outside = self.ctx.input.pressed
+            && last.is_some_and(|r| !self.ctx.input.over(r))
+            && !self.ctx.input.over((0.0, y, ww, h));
+        if pressed_outside || self.ctx.input.key(super::input::Key::Escape) {
+            *open = false;
+            self.ctx.memory.modal_rect = None;
+            self.ctx.repaint = true;
+            return false;
+        }
+        self.ctx.in_modal = true;
+        let rect = self.glass_panel(0.0, y, width.min(ww - 32.0), super::theme::RADIUS_WINDOW, add);
+        self.ctx.in_modal = false;
+        self.ctx.memory.modal_rect = Some((self.offset.0 + rect.0, self.offset.1 + rect.1, rect.2, rect.3));
+        self.ctx.memory.modal_drawn = true;
+        true
+    }
+
+    /// Divisão arrastável (Tahoe `split_view`): dois painéis lado a lado (horizontal)
+    /// ou um acima do outro (vertical), com divisor fluido, limites mínimo/máximo e
+    /// cursor de redimensionamento. `first_size` e `second_size` são os tamanhos em
+    /// pontos de cada painel; o divisor move ambos respeitando os mínimos.
+    ///
+    /// ```ignore
+    /// ui.split_view(42, true, &mut left_w, &mut right_w, 200.0, 200.0,
+    ///     |ui| { ui.label("Esquerda"); },
+    ///     |ui| { ui.label("Direita"); },
+    /// );
+    /// ```
+    pub fn split_view(
+        &mut self,
+        id: u64,
+        horizontal: bool,
+        first_size: &mut f32,
+        second_size: &mut f32,
+        min_first: f32,
+        min_second: f32,
+        add_first: impl FnOnce(&mut Ui),
+        add_second: impl FnOnce(&mut Ui),
+    ) -> Response {
+        let t = self.ctx.theme.clone();
+        let rect = self.alloc(None, if horizontal { t.row } else { 0.0 });
+        let (x, y, w, h) = rect;
+        let total = if horizontal { w } else { h };
+        let first = first_size.min(total - min_second).max(min_first);
+        let second = (total - first).max(min_second);
+        *first_size = first;
+        *second_size = second;
+        let split_w = 8.0;
+        let split_x = if horizontal { x + first - split_w / 2.0 } else { x };
+        let split_y = if horizontal { y } else { y + first - split_w / 2.0 };
+        let split_rect = if horizontal {
+            (split_x, y, split_w, h)
+        } else {
+            (x, split_y, w, split_w)
+        };
+        let r = self.interact(id, split_rect);
+        if r.clicked && self.ctx.memory.split_drag.is_none() {
+            self.ctx.memory.split_drag = Some((id, if horizontal { r.rect.0 } else { r.rect.1 }, first));
+        }
+        if let Some((drag_id, start_pos, start_size)) = self.ctx.memory.split_drag {
+            if drag_id == id && self.ctx.input.down {
+                let delta = if horizontal {
+                    self.ctx.input.pointer.map_or(0.0, |p| p.0) - start_pos
+                } else {
+                    self.ctx.input.pointer.map_or(0.0, |p| p.1) - start_pos
+                };
+                let new_first = (start_size + delta).clamp(min_first, total - min_second);
+                *first_size = new_first;
+                *second_size = (total - new_first).max(min_second);
+                self.ctx.ticking = true;
+            } else {
+                self.ctx.memory.split_drag = None;
+            }
+        }
+        // Primeiro painel (salva/restaura estado de layout).
+        let saved_x = self.x;
+        let saved_w = self.width;
+        let saved_y = self.cursor_y;
+        let saved_flow = self.flow;
+        self.x = x;
+        self.width = if horizontal { first } else { w };
+        self.cursor_y = y;
+        self.flow = Flow::Column;
+        add_first(self);
+        self.x = saved_x;
+        self.width = saved_w;
+        self.cursor_y = saved_y;
+        self.flow = saved_flow;
+        // Divisor (cápsula fina).
+        let over = r.hovered || self.ctx.memory.split_drag.is_some_and(|(d, _, _)| d == id);
+        fill_rounded(self.canvas, split_rect.0, split_rect.1, split_rect.2, split_rect.3, split_rect.2 / 2.0, color(if over { t.accent } else { t.shade(40) }));
+        // Segundo painel (salva/restaura estado de layout).
+        let saved_x = self.x;
+        let saved_w = self.width;
+        let saved_y = self.cursor_y;
+        let saved_flow = self.flow;
+        self.x = if horizontal { x + first } else { x };
+        self.width = if horizontal { second } else { w };
+        self.cursor_y = if horizontal { y } else { y + first };
+        self.flow = Flow::Column;
+        add_second(self);
+        self.x = saved_x;
+        self.width = saved_w;
+        self.cursor_y = saved_y;
+        self.flow = saved_flow;
+        r
+    }
+
+
     /// Área de texto própria do app (editor, terminal) com o foco: o compositor fica
     /// sabendo (`zwp_text_input_v3`) e o teclado na tela aparece, como nos campos do kit.
     /// `rect` é o retângulo da área (onde o cursor está), relativo a este `Ui`.
