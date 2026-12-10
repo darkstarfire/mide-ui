@@ -253,7 +253,40 @@ pub fn mime_for(path: &Path) -> Option<String> {
         return Some("inode/directory".into());
     }
     let name = path.file_name()?.to_string_lossy().to_lowercase();
-    globs().iter().filter(|(_, pattern, _)| glob_matches(pattern, &name)).max_by_key(|(weight, pattern, _)| (*weight, pattern.len())).map(|(_, _, mime)| mime.clone())
+    // Tenta o shared-mime-info do sistema primeiro.
+    if let Some(mime) = globs().iter().filter(|(_, pattern, _)| glob_matches(pattern, &name)).max_by_key(|(weight, pattern, _)| (*weight, pattern.len())).map(|(_, _, mime)| mime.clone()) {
+        return Some(mime);
+    }
+    // Fallback: padrões comuns quando o sistema não tem mime/globs2 ou não casa o arquivo.
+    fallback_mime_for(&name)
+}
+
+/// MIME types comuns para extensões que podem não estar no mime/globs2 do sistema.
+/// Mantém o seletor de arquivos funcional em ambientes minimalistas.
+fn fallback_mime_for(name: &str) -> Option<String> {
+    let ext = name.rsplit('.').next()?;
+    match ext {
+        "md" | "markdown" => Some("text/markdown".into()),
+        "txt" => Some("text/plain".into()),
+        "html" | "htm" => Some("text/html".into()),
+        "css" => Some("text/css".into()),
+        "js" => Some("text/javascript".into()),
+        "json" => Some("application/json".into()),
+        "xml" => Some("application/xml".into()),
+        "png" => Some("image/png".into()),
+        "jpg" | "jpeg" => Some("image/jpeg".into()),
+        "gif" => Some("image/gif".into()),
+        "svg" => Some("image/svg+xml".into()),
+        "webp" => Some("image/webp".into()),
+        "pdf" => Some("application/pdf".into()),
+        "zip" => Some("application/zip".into()),
+        "tar" => Some("application/x-tar".into()),
+        "gz" => Some("application/gzip".into()),
+        "mp3" => Some("audio/mpeg".into()),
+        "wav" => Some("audio/wav".into()),
+        "mp4" => Some("video/mp4".into()),
+        _ => None,
+    }
 }
 
 /// Regras do shared-mime-info (peso, padrão em minúsculas, tipo), lidas uma vez.

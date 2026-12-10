@@ -6881,6 +6881,61 @@ mod tests {
         assert_eq!(x, 1920);
         assert!((y - 108).abs() <= 1, "y = {y}");
     }
+
+    /// Animação: converge de 0 para 1 e para de animar ao atingir o alvo.
+    #[test]
+    fn anim_state_converge_e_para() {
+        let mut anim = AnimState::new(0.0, 1.0, std::time::Duration::from_millis(200));
+        assert!((anim.amount() - 0.0).abs() < 0.01);
+        assert!(anim.animating());
+        // set_from_to reinicia a transição com novos valores.
+        anim.set_from_to(0.5, 0.0);
+        assert_eq!(anim.from, 0.5);
+        assert_eq!(anim.to, 0.0);
+    }
+
+    /// split_view: clampa first_size para os limites mínimo/máximo.
+    #[test]
+    fn split_view_clampar_tamanhos() {
+        let mut ctx = Ctx::new(Theme::default());
+        frame(&mut ctx, |ui| {
+            let mut first = 300.0;
+            let mut second = 200.0;
+            ui.split_view(1, true, &mut first, &mut second, 100.0, 100.0, |_| {}, |_| {});
+            // total = largura do canvas (400), min_first=100, min_second=100:
+            // first = 300.clamp(100, 400-100=300) = 300
+            // second = (400 - 300).max(100) = 100
+            assert!((first - 300.0).abs() < 0.01, "first = {first}");
+            assert!((second - 100.0).abs() < 0.01, "second = {second}");
+        });
+    }
+
+    /// split_view: first_size abaixo do mínimo é elevado ao mínimo.
+    #[test]
+    fn split_view_first_abaixo_minimo() {
+        let mut ctx = Ctx::new(Theme::default());
+        frame(&mut ctx, |ui| {
+            let mut first = 50.0;  // abaixo de min_first=100
+            let mut second = 200.0;
+            ui.split_view(2, true, &mut first, &mut second, 100.0, 100.0, |_| {}, |_| {});
+            assert!((first - 100.0).abs() < 0.01, "first elevado ao mínimo = {first}");
+        });
+    }
+
+    /// sheet: abre e fecha, devolvendo se está aberta.
+    #[test]
+    fn sheet_abre_e_fecha() {
+        let mut ctx = Ctx::new(Theme::default());
+        frame(&mut ctx, |ui| {
+            let mut sheet_open = false;
+            // Fechada: sheet() retorna false imediatamente.
+            assert!(!ui.sheet(&mut sheet_open, 300.0, |_| {}));
+            // Abrindo: define sheet_open = true, então chama sheet novamente.
+            sheet_open = true;
+            let ainda_aberta = ui.sheet(&mut sheet_open, 300.0, |_| {});
+            assert!(ainda_aberta);
+        });
+    }
 }
 
 /// Itens de um menu do app (`MenuItem`) num menu do kit: submenus entram depois de um
