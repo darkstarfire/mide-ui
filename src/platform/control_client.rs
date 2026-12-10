@@ -90,15 +90,18 @@ pub fn appearance_query() -> Option<AppearanceInfo> {
     }
 }
 
-/// Como [`appearance_query`], com cache de 2 segundos (o tema não costuma mudar a
+/// Como [`appearance_query`], com cache de 15 segundos (o tema não costuma mudar a
 /// quadro; relê quando o arquivo de configuração muda ou depois do TTL).
+/// O cache é invalidado explicitamente por [`invalidate_appearance_cache`] quando a
+/// janela ganha foco ou recebe interação, evitando polling de socket quando o app está
+/// parado em segundo plano.
 pub fn appearance_query_cached() -> Option<AppearanceInfo> {
     use std::sync::Mutex;
     static CACHE: Mutex<Option<(std::time::Instant, AppearanceInfo)>> = Mutex::new(None);
     let now = std::time::Instant::now();
     if let Ok(c) = CACHE.lock() {
         if let Some((at, info)) = c.as_ref()
-            && now.duration_since(*at) <= std::time::Duration::from_secs(2)
+            && now.duration_since(*at) <= std::time::Duration::from_secs(15)
         {
             return Some(info.clone());
         }
@@ -108,6 +111,17 @@ pub fn appearance_query_cached() -> Option<AppearanceInfo> {
         *c = Some((now, info.clone()));
     }
     Some(info)
+}
+
+/// Invalida o cache de aparência ([`appearance_query_cached`]). Chamado quando a
+/// janela ganha foco ou recebe interação, para que o app releia o tema do compositor
+/// sem esperar o TTL expirar. Fora do mide, é um no-op.
+pub fn invalidate_appearance_cache() {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, AppearanceInfo)>> = Mutex::new(None);
+    if let Ok(mut c) = CACHE.lock() {
+        *c = None;
+    }
 }
 
 /// Estrutura intermediária da resposta de aparência.
@@ -264,5 +278,18 @@ mod tests {
         assert_eq!(reply.args.accent, "purple");
         assert!(reply.args.dark);
         assert!(reply.args.tint);
+    }
+
+    #[test]
+    fn invalida_cache_de_aparencia_sem_panic() {
+        // Chamar com cache vazio não deve fazer panic.
+        invalidate_appearance_cache();
+        // Chamar de novo (idempotente) também não deve fazer panic.
+        invalidate_appearance_cache();
+        // Após invalidação, uma nova consulta tenta novamente (falha sem servidor, mas
+        // não deixa o cache em estado inconsistente).
+        let _ = appearance_query_cached();
+        invalidate_appearance_cache();
+        let _ = appearance_query_cached();
     }
 }

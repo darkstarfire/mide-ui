@@ -851,6 +851,9 @@ pub struct Ctx {
     /// Campo de texto com o foco neste quadro (retângulo na janela, em pontos): a janela
     /// avisa o compositor (`zwp_text_input_v3`) e o teclado na tela aparece.
     pub text_input: Option<(f32, f32, f32, f32)>,
+    /// A janela estava ativa no quadro anterior: usado para invalidar o cache de aparência
+    /// quando a janela ganha foco, sem polling periódico de socket.
+    pub was_window_active: bool,
 }
 
 /// O que o passe da tela principal deixou no `Ctx` e que um passe de outra tela não
@@ -955,6 +958,7 @@ impl Ctx {
             window_glass: false,
             glass_allowed: true,
             text_input: None,
+            was_window_active: false,
         }
     }
 
@@ -1120,6 +1124,13 @@ impl Ctx {
         self.glass.clear();
         self.glass_capable = false;
         self.cursor = None;
+        // Quando a janela ganha o foco, invalida o cache de aparência para que o app
+        // releia o tema do compositor sem esperar o TTL expirar. Sem polling periódico
+        // de socket quando a janela está parada em segundo plano.
+        if self.input.window_active() && !self.was_window_active {
+            crate::control_client::invalidate_appearance_cache();
+        }
+        self.was_window_active = self.input.window_active();
         // Ícones que ficaram prontos; enquanto houver algum carregando, mais quadros.
         if let Some(done) = &self.icon_done {
             while let Ok((key, icon)) = done.try_recv() {
