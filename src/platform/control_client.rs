@@ -52,7 +52,7 @@ fn ask_compositor_json<T: for<'de> Deserialize<'de>>(frame: &serde_json::Value) 
 }
 
 /// Uma região de vidro pedida por uma camada, no formato de fio (JSON).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlassRegion {
     pub radius: f32,
     pub alpha: f32,
