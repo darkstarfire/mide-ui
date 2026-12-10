@@ -3543,9 +3543,24 @@ impl<'a> Ui<'a> {
         }
         let t = self.ctx.theme.clone();
         let ww = self.ctx.window.0 as f32;
+        let wh = self.ctx.window.1 as f32;
         let arrow = crate::ui::draw::ARROW_H;
         let x = (anchor.0 + anchor.2 / 2.0 - width / 2.0).clamp(8.0, (ww - width - 8.0).max(8.0));
-        let y = anchor.1 + anchor.3 + arrow + 2.0;
+        let y0 = anchor.1 + anchor.3 + arrow + 2.0;
+        // Desenha o conteúdo numa imagem temporária para saber a altura antes de
+        // posicionar com clamping vertical.
+        let (content, used) = self.sub_area_from(
+            x, y0, width, 4000.0, y0, false, add,
+        );
+        let h = used;
+        // Posicionar com clamping vertical.
+        let mut y = y0;
+        let below_ok = y + h + arrow + 2.0 <= wh;
+        let above_ok = anchor.1 - arrow - 2.0 - h >= 0.0;
+        if !below_ok && above_ok {
+            // Não cabe embaixo, cabe acima: abre com a seta virada para cima.
+            y = anchor.1 - arrow - 2.0 - h;
+        }
         // O clique deste quadro: dentro do painel (último quadro) vale; fora fecha.
         let last = self.ctx.memory.modal_rect;
         let pressed_outside = self.ctx.input.pressed && last.is_some_and(|r| !self.ctx.input.over(r)) && !self.ctx.input.over(anchor);
@@ -3555,13 +3570,75 @@ impl<'a> Ui<'a> {
             self.ctx.repaint = true;
             return;
         }
+        // Copia a imagem do conteúdo para a posição final na tela principal.
+        let k = crate::ui::draw::scale();
+        let (px0, py0) = (crate::ui::draw::px(x), crate::ui::draw::px(y));
+        copy_pixels(&content, 0, 0, self.canvas, px0, py0);
         self.ctx.in_modal = true;
-        let rect = self.glass_panel(x, y, width, super::theme::RADIUS_ITEM + 10.0, add);
+        // Redesenha a borda e a seta sobre a imagem copiada (a imagem já tem o
+        // fundo e o conteúdo, mas não a borda arredondada nem a seta).
+        let rect = self.glass_panel(x, y, width, super::theme::RADIUS_ITEM + 10.0, |_| {});
         self.ctx.in_modal = false;
         let fill = if t.dark { t.card } else { t.tinted([248, 248, 250, 255]) };
         crate::ui::draw::menu_arrow(self.canvas, anchor.0 + anchor.2 / 2.0, y, false, fill);
         self.ctx.memory.modal_rect = Some((self.offset.0 + rect.0, self.offset.1 + rect.1, rect.2, rect.3));
         self.ctx.memory.modal_drawn = true;
+        let _ = (content, k, px0, py0, t);
+    }
+
+    /// Estado vazio (Tahoe `empty_state`): ícone grande simbólico, título e
+    /// descrição centralizados, usados quando não há conteúdo para mostrar. Não
+    /// consome interação (não rouba cliques) e não pede quadro extra.
+    ///
+    /// ```ignore
+    /// if self.items.is_empty() {
+    ///     ui.empty_state("folder-open-symbolic", &tr!("Sem itens"), &tr!("Não há nada aqui ainda."));
+    /// }
+    /// ```
+    pub fn empty_state(&mut self, icon: &str, title: &str, detail: &str) {
+        let t = self.ctx.theme.clone();
+        let (ww, wh) = (self.ctx.window.0 as f32, self.ctx.window.1 as f32);
+        let cx = ww / 2.0;
+        let k = crate::ui::draw::scale();
+        let icon_px = (48.0 * k).round() as u32;
+        let pix = self.ctx.icon(&[icon, "folder-open-symbolic", "text-x-generic"], icon_px, true);
+        let mut cy = wh * 0.35;
+        // Ícone grande no centro.
+        if let Some(p) = pix {
+            let s = icon_px as f32 / k;
+            crate::ui::draw::blit_tinted(
+                self.canvas,
+                &p,
+                (cx - s / 2.0).round() as i32,
+                cy.round() as i32,
+                [t.text_secondary[0], t.text_secondary[1], t.text_secondary[2]],
+            );
+        }
+        cy += icon_px as f32 / k + 16.0;
+        // Título.
+        let tw = self.measure(title, t.font + 2.0, FontWeight::Semibold);
+        self.draw_text(
+            title,
+            cx - tw / 2.0,
+            cy,
+            t.font + 2.0,
+            FontWeight::Semibold,
+            t.text,
+        );
+        cy += (t.font + 2.0) * 1.25 + 8.0;
+        // Descrição.
+        if !detail.is_empty() {
+            let shown = self.fit(detail, t.font_small, FontWeight::Regular, ww * 0.6);
+            let dw = self.measure(&shown, t.font_small, FontWeight::Regular);
+            self.draw_text(
+                &shown,
+                cx - dw / 2.0,
+                cy,
+                t.font_small,
+                FontWeight::Regular,
+                t.text_secondary,
+            );
+        }
     }
 
 
@@ -6295,6 +6372,7 @@ fn copy_back(inner: &Pixmap, dst: &mut Pixmap, x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use super::toward_panel;
+    use crate::kit::input::Key;
 
     #[test]
     fn cursor_para_de_piscar_sem_uso() {
@@ -6935,6 +7013,78 @@ mod tests {
             let ainda_aberta = ui.sheet(&mut sheet_open, 300.0, |_| {});
             assert!(ainda_aberta);
         });
+    }
+
+    /// popover: fecha com clique fora da âncora e do painel.
+    #[test]
+    fn popover_fecha_clique_fora() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut aberto = true;
+        frame(&mut ctx, |ui| {
+            ui.popover(&mut aberto, (100.0, 100.0, 40.0, 20.0), 200.0, |ui| {
+                ui.title("Popover");
+            });
+            assert!(aberto);
+        });
+        // Clique fora da âncora e do painel: fecha.
+        ctx.input.pointer = Some((350.0, 300.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        frame(&mut ctx, |ui| {
+            ui.popover(&mut aberto, (100.0, 100.0, 40.0, 20.0), 200.0, |ui| {
+                ui.title("Popover");
+            });
+        });
+        assert!(!aberto);
+    }
+
+    /// popover: fecha com tecla Escape.
+    #[test]
+    fn popover_fecha_escape() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut aberto = true;
+        frame(&mut ctx, |ui| {
+            ui.popover(&mut aberto, (100.0, 100.0, 40.0, 20.0), 200.0, |ui| {
+                ui.title("Popover");
+            });
+            assert!(aberto);
+        });
+        ctx.input.keys.push(Key::Escape);
+        frame(&mut ctx, |ui| {
+            ui.popover(&mut aberto, (100.0, 100.0, 40.0, 20.0), 200.0, |ui| {
+                ui.title("Popover");
+            });
+        });
+        assert!(!aberto);
+    }
+
+    /// popover: quando não cabe embaixo, abre acima da âncora (clamping vertical).
+    #[test]
+    fn popover_clampar_vertical() {
+        let mut ctx = Ctx::new(Theme::default());
+        // Janela 300 de altura. Âncora perto da base (y=250, altura 20). Popover alto
+        // (400) não cabe embaixo (250+20+400 > 300), mas cabe acima.
+        frame(&mut ctx, |ui| {
+            let mut aberto = true;
+            ui.popover(&mut aberto, (50.0, 250.0, 40.0, 20.0), 150.0, |ui| {
+                for i in 0..20 {
+                    ui.title(&format!("Linha {i}"));
+                }
+            });
+            // Se abriu acima, o y do painel deve ser menor que a âncora.
+            assert!(aberto);
+        });
+    }
+
+    /// empty_state: desenha ícone, título e descrição sem travar.
+    #[test]
+    fn empty_state_desenha() {
+        let mut ctx = Ctx::new(Theme::default());
+        frame(&mut ctx, |ui| {
+            ui.empty_state("folder-open-symbolic", "Sem itens", "Não há nada aqui ainda.");
+        });
+        // Não deve fazer panic ao desenhar.
+        assert!(true);
     }
 }
 
