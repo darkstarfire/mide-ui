@@ -1,4 +1,11 @@
 //! Lado cliente do canal de controle do compositor (`$XDG_RUNTIME_DIR/<socket>.ctl`).
+//!
+//! Comandos legais continuam como strings (`ask_compositor`). Clientes novos (`mide-ui`)
+//! também podem enviar mensagens tipadas em JSON (`control_ipc::ControlFrame`), que o
+//! servidor mide interpreta com prioridade sobre o parsing legado de strings.
+//! As definições de tipos ficam no servidor (`mide::control_ipc`); aqui só montamos e
+//! parseamos o JSON de fio, para não criar dependência cíclica (`mide` já depende de
+//! `mide-ui`).
 
 use std::{
     io::{BufRead, BufReader, Write},
@@ -7,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+use serde::{Deserialize, Serialize};
+
 /// Caminho do canal de controle do compositor (`<socket>.ctl`).
 pub fn control_path() -> Option<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
@@ -14,7 +23,8 @@ pub fn control_path() -> Option<PathBuf> {
     Some(PathBuf::from(runtime).join(format!("{display}.ctl")))
 }
 
-/// Envia um comando ao compositor e devolve as linhas da resposta (sem `end`).
+/// Envia um comando legado (string) ao compositor e devolve as linhas da resposta
+/// (sem a linha `end`).
 pub fn ask_compositor(command: &str) -> Option<Vec<String>> {
     let mut stream = UnixStream::connect(control_path()?).ok()?;
     stream.set_read_timeout(Some(Duration::from_millis(300))).ok()?;
@@ -28,6 +38,91 @@ pub fn ask_compositor(command: &str) -> Option<Vec<String>> {
         lines.push(line);
     }
     Some(lines)
+}
+
+/// Envia um quadro tipado (JSON, uma linha) e devolve a primeira linha de resposta
+/// parseada, se for JSON.
+fn ask_compositor_json<T: for<'de> Deserialize<'de>>(frame: &serde_json::Value) -> Option<T> {
+    let mut stream = UnixStream::connect(control_path()?).ok()?;
+    stream.set_read_timeout(Some(Duration::from_millis(300))).ok()?;
+    let payload = serde_json::to_string(frame).ok()?;
+    stream.write_all(format!("{payload}\n").as_bytes()).ok()?;
+    let line = BufReader::new(stream).lines().next().transpose().ok()??;
+    serde_json::from_str(&line).ok()
+}
+
+/// Uma região de vidro pedida por uma camada, no formato de fio (JSON).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlassRegion {
+    pub radius: f32,
+    pub alpha: f32,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Resposta do servidor a uma consulta de aparência.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppearanceInfo {
+    pub theme: String,
+    pub accent: String,
+    pub dark: bool,
+    pub tint: bool,
+}
+
+/// Consulta a aparência atual do compositor (tema, cor de destaque, escuro, tingido
+/// do vidro). Fora do mide, ou se o servidor não responder, retorna `None`.
+pub fn appearance_query() -> Option<AppearanceInfo> {
+    let frame = serde_json::json!({
+        "version": 1u32,
+        "op": "appearance_query",
+    });
+    let reply: AppearanceReply = ask_compositor_json(&frame)?;
+    match reply.op.as_str() {
+        "appearance" => Some(AppearanceInfo {
+            theme: reply.args.theme,
+            accent: reply.args.accent,
+            dark: reply.args.dark,
+            tint: reply.args.tint,
+        }),
+        _ => None,
+    }
+}
+
+/// Como [`appearance_query`], com cache de 2 segundos (o tema não costuma mudar a
+/// quadro; relê quando o arquivo de configuração muda ou depois do TTL).
+pub fn appearance_query_cached() -> Option<AppearanceInfo> {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(std::time::Instant, AppearanceInfo)>> = Mutex::new(None);
+    let now = std::time::Instant::now();
+    if let Ok(c) = CACHE.lock() {
+        if let Some((at, info)) = c.as_ref()
+            && now.duration_since(*at) <= std::time::Duration::from_secs(2)
+        {
+            return Some(info.clone());
+        }
+    }
+    let info = appearance_query()?;
+    if let Ok(mut c) = CACHE.lock() {
+        *c = Some((now, info.clone()));
+    }
+    Some(info)
+}
+
+/// Estrutura intermediária da resposta de aparência.
+#[derive(Debug, Deserialize)]
+struct AppearanceReply {
+    op: String,
+    args: AppearanceArgs,
+}
+
+#[derive(Debug, Deserialize)]
+struct AppearanceArgs {
+    theme: String,
+    accent: String,
+    dark: bool,
+    tint: bool,
 }
 
 /// Regiões de vidro de uma camada (barra, menus, notificações). Cada camada guarda o
@@ -55,14 +150,34 @@ impl Glass {
         if rects.is_empty() && self.last.is_none() {
             return;
         }
-        let mut command = format!("glass {namespace}");
-        for (x, y, w, h, r, a) in rects {
-            if *a >= 0.999 {
-                command.push_str(&format!(" {r}:{},{},{},{}", x.round(), y.round(), w.round(), h.round()));
-            } else if *a > 0.01 {
-                command.push_str(&format!(" {r}@{a:.2}:{},{},{},{}", x.round(), y.round(), w.round(), h.round()));
+        let regions: Vec<GlassRegion> = rects
+            .iter()
+            .map(|(x, y, w, h, r, a)| GlassRegion {
+                radius: *r,
+                alpha: *a,
+                x: x.round() as i32,
+                y: y.round() as i32,
+                w: w.round() as i32,
+                h: h.round() as i32,
+            })
+            .collect();
+        let frame = serde_json::json!({
+            "version": 1u32,
+            "op": "glass_regions",
+            "args": { "namespace": namespace, "regions": regions },
+        });
+        let command = serde_json::to_string(&frame).unwrap_or_else(|_| {
+            // Fallback para o comando legado se a serialização falhar.
+            let mut cmd = format!("glass {namespace}");
+            for (x, y, w, h, r, a) in rects {
+                if *a >= 0.999 {
+                    cmd.push_str(&format!(" {r}:{},{},{},{}", x.round(), y.round(), w.round(), h.round()));
+                } else if *a > 0.01 {
+                    cmd.push_str(&format!(" {r}@{a:.2}:{},{},{},{}", x.round(), y.round(), w.round(), h.round()));
+                }
             }
-        }
+            cmd
+        });
         if self.last.as_deref() == Some(command.as_str()) {
             return;
         }
@@ -126,4 +241,28 @@ pub fn on_mide() -> bool {
         }
         control_path().is_some_and(|p| UnixStream::connect(p).is_ok())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regiao_de_vidro_roundtrip_json() {
+        let reg = GlassRegion { radius: 28.0, alpha: 0.5, x: 4, y: 31, w: 200, h: 120 };
+        let json = serde_json::to_string(&reg).unwrap();
+        let de: GlassRegion = serde_json::from_str(&json).unwrap();
+        assert_eq!(de, reg);
+    }
+
+    #[test]
+    fn resposta_de_aparencia_parseia() {
+        let json = r#"{"op":"appearance","args":{"theme":"dark","accent":"purple","dark":true,"tint":true}}"#;
+        let reply: AppearanceReply = serde_json::from_str(json).unwrap();
+        assert_eq!(reply.op, "appearance");
+        assert_eq!(reply.args.theme, "dark");
+        assert_eq!(reply.args.accent, "purple");
+        assert!(reply.args.dark);
+        assert!(reply.args.tint);
+    }
 }

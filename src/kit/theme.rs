@@ -179,9 +179,15 @@ pub fn on_color(c: Rgba) -> Rgba {
 }
 
 /// Vidro tingido pela cor de destaque (`[appearance] tint`, ligado por padrão;
-/// Configurações → Aparência). Só no mide: fora dele, o tema segue o sistema.
+/// Configurações → Aparência). No mide, vem do compositor via canal de controle;
+/// fora dele, lê o arquivo local.
 pub fn tint_enabled() -> bool {
-    crate::control_client::on_mide() && !matches!(crate::settings_file::cached("appearance", "tint"), Some(crate::settings_file::Value::Bool(false)))
+    if crate::control_client::on_mide() {
+        return crate::control_client::appearance_query_cached()
+            .map(|a| a.tint)
+            .unwrap_or(true);
+    }
+    !matches!(crate::settings_file::cached("appearance", "tint"), Some(crate::settings_file::Value::Bool(false)))
 }
 
 /// Cor e força do toque de cor no vidro e nas transparências (barra, dock, menus,
@@ -209,13 +215,20 @@ pub fn accent_key() -> String {
     }
 }
 
-/// A cor de destaque da sessão no tema claro ou escuro. Fora do mide, a do sistema
-/// (portal do freedesktop, `accent-color`), se ele tiver uma.
+/// A cor de destaque da sessão no tema claro ou escuro. No mide, a chave vem do
+/// compositor via canal de controle (sincronizada com as Configurações); fora do mide,
+/// a do sistema (portal do freedesktop, `accent-color`), se ele tiver uma.
 pub fn system_accent(dark: bool) -> Rgba {
-    if !crate::control_client::on_mide() {
-        if let Some(c) = portal_appearance().1 {
+    if crate::control_client::on_mide() {
+        if let Some(info) = crate::control_client::appearance_query_cached() {
+            let key = info.accent;
+            let (_, _, light, dim) = ACCENTS.iter().find(|(k, ..)| *k == key).copied().unwrap_or(ACCENTS[0]);
+            let c = if dark { dim } else { light };
             return [c[0], c[1], c[2], 255];
         }
+        // Se o compositor não respondeu, cai para o arquivo local.
+    } else if let Some(c) = portal_appearance().1 {
+        return [c[0], c[1], c[2], 255];
     }
     let key = accent_key();
     let (_, _, light, dim) = ACCENTS.iter().find(|(k, ..)| *k == key).copied().unwrap_or(ACCENTS[0]);
@@ -230,13 +243,16 @@ pub fn scrollbars_always() -> bool {
     matches!(crate::settings_file::cached("appearance", "scrollbars"), Some(crate::settings_file::Value::Text(s)) if s == "always")
 }
 
-/// O tema da sessão é o escuro. No mide, a escolha das Configurações; fora dele, a do
-/// sistema (portal do freedesktop, `color-scheme`: GNOME, KDE e outros).
+/// O tema da sessão é o escuro. No mide, a escolha das Configurações (sincronizada pelo
+/// compositor via canal de controle); fora dele, a do sistema
+/// (portal do freedesktop, `color-scheme`: GNOME, KDE e outros).
 pub fn system_dark() -> bool {
-    if !crate::control_client::on_mide() {
-        return portal_appearance().0;
+    if crate::control_client::on_mide() {
+        return crate::control_client::appearance_query_cached()
+            .map(|a| a.dark)
+            .unwrap_or(false);
     }
-    matches!(crate::settings_file::cached("appearance", "theme"), Some(crate::settings_file::Value::Text(s)) if s == "dark")
+    portal_appearance().0
 }
 
 /// Aparência pedida pelo sistema fora do mide, pelo portal do freedesktop
