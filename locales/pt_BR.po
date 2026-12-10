@@ -566,6 +566,9 @@ msgstr "Verde"
 msgid "Graphite"
 msgstr "Grafite"
 
+msgid "Default (Blue)"
+msgstr "Padrão (azul)"
+
 msgid "White"
 msgstr "Branco"
 
@@ -583,3 +586,9 @@ msgstr "Sino"
 
 msgid "Pop"
 msgstr "Pop"
+
+msgid "AM"
+msgstr "AM"
+
+msgid "PM"
+msgstr "PM"

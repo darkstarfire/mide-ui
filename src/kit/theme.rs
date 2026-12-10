@@ -57,6 +57,10 @@ pub struct Theme {
     pub sidebar_glass: Rgba,
     /// Tema escuro (apps que desenham por conta própria escolhem as cores por aqui).
     pub dark: bool,
+    /// Cor que pinta a interface (Configurações → Aparência), ou `None` no padrão e nas
+    /// cores neutras. Quem pinta fundos com cor fixa (menus, popovers, vidro) passa por
+    /// [`Theme::tinted`].
+    pub tint: Option<[u8; 3]>,
     /// Cantos dos cartões e dos controles.
     pub radius: f32,
     pub control_radius: f32,
@@ -91,6 +95,7 @@ impl Default for Theme {
             danger: [210, 40, 40, 255],
             sidebar_glass: [248, 248, 250, 178],
             dark: false,
+            tint: None,
             radius: 10.0,
             control_radius: 7.0,
             font: 13.5,
@@ -136,15 +141,29 @@ impl Theme {
         let mut theme = if dark { Self::dark() } else { Self::default() };
         theme.accent = system_accent(dark);
         theme.on_accent = on_color(theme.accent);
-        // Vidro e transparências com um toque da cor de destaque (como o macOS): as
-        // superfícies translúcidas puxam um pouco para a cor; os cartões e o fundo das
-        // janelas ficam neutros, para o texto e as fotos continuarem com a cor certa.
-        if let Some((tint, amount)) = glass_tint(dark) {
-            theme.sidebar_glass = mix(theme.sidebar_glass, tint, amount * 1.2);
-            theme.sidebar = mix(theme.sidebar, tint, amount * 0.6);
-            theme.menu = mix(theme.menu, tint, amount * 0.6);
+        // Interface na cor escolhida (como os Macs coloridos): fundos, barras laterais,
+        // cartões e menus puxam de leve para a cor. O padrão (azul) e as cores neutras
+        // (grafite, branco, preto) deixam o claro e o escuro como sempre foram.
+        theme.tint = ui_tint(dark);
+        if let Some(c) = theme.tint {
+            // No claro a mesma mistura aparece menos (fundos quase brancos): um pouco mais.
+            let (bg, side, card, menu, glass) = if dark { (0.12, 0.16, 0.09, 0.14, 0.20) } else { (0.16, 0.24, 0.07, 0.16, 0.30) };
+            theme.background = mix(theme.background, c, bg);
+            theme.sidebar = mix(theme.sidebar, c, side);
+            theme.card = mix(theme.card, c, card);
+            theme.menu = mix(theme.menu, c, menu);
+            theme.sidebar_glass = mix(theme.sidebar_glass, c, glass);
         }
         theme
+    }
+
+    /// Fundo `base` (menus, popovers, painéis de vidro) com o toque da cor escolhida,
+    /// mantendo a transparência; igual a `base` no padrão.
+    pub fn tinted(&self, base: Rgba) -> Rgba {
+        match self.tint {
+            Some(c) => mix(base, c, if self.dark { 0.25 } else { 0.34 }),
+            None => base,
+        }
     }
 
     /// Tom de contraste com a transparência `alpha` (preto no claro, branco no escuro).
@@ -159,7 +178,7 @@ impl Theme {
 /// branco. O branco no tema claro e o preto no escuro ficam um tom afastados do fundo,
 /// para a seleção e os interruptores ligados continuarem à vista.
 pub const ACCENTS: &[(&str, &str, [u8; 3], [u8; 3])] = &[
-    ("blue", "Blue", [10, 110, 235], [30, 125, 245]),
+    ("blue", "Default (Blue)", [10, 110, 235], [30, 125, 245]),
     ("purple", "Purple", [135, 70, 200], [160, 95, 225]),
     ("pink", "Pink", [215, 50, 125], [235, 80, 150]),
     ("red", "Red", [215, 45, 45], [235, 75, 70]),
@@ -190,15 +209,32 @@ pub fn tint_enabled() -> bool {
     !matches!(crate::settings_file::cached("appearance", "tint"), Some(crate::settings_file::Value::Bool(false)))
 }
 
-/// Cor e força do toque de cor no vidro e nas transparências (barra, dock, menus,
-/// barras laterais), ou `None` com o tingido desligado. Mais forte no escuro, onde o
-/// mesmo tanto de cor aparece menos.
-pub fn glass_tint(dark: bool) -> Option<([u8; 3], f32)> {
-    if !tint_enabled() {
+/// Cores de destaque que não pintam a interface: a padrão (azul, o visual de sempre) e
+/// as neutras.
+const NEUTRAL_ACCENTS: &[&str] = &["blue", "graphite", "white", "black"];
+
+/// Cor que pinta a interface (fundos das janelas, barras laterais, menus, vidro), ou
+/// `None` com a cor padrão, uma neutra ou o interruptor desligado.
+pub fn ui_tint(dark: bool) -> Option<[u8; 3]> {
+    if !tint_enabled() || NEUTRAL_ACCENTS.contains(&accent_key().as_str()) {
         return None;
     }
     let [r, g, b, _] = system_accent(dark);
-    Some(([r, g, b], if dark { 0.14 } else { 0.10 }))
+    Some([r, g, b])
+}
+
+/// Cor e força do toque de cor no vidro (dock, menus, barra, barras laterais), quando
+/// a interface é pintada ([`ui_tint`]). Mais forte no escuro, onde o mesmo tanto de
+/// cor aparece menos.
+pub fn glass_tint(dark: bool) -> Option<([u8; 3], f32)> {
+    ui_tint(dark).map(|c| (c, if dark { 0.18 } else { 0.28 }))
+}
+
+/// Transparência do véu na cor escolhida por cima do vidro das peças do shell (dock),
+/// como o vidro colorido dos Macs: a cor aparece e o desfoque continua visível através
+/// dela. Mais forte no claro, onde o vidro é quase branco.
+pub fn tint_veil(dark: bool) -> u8 {
+    if dark { 52 } else { 72 }
 }
 
 /// `base` com `amount` (0 a 1) de `over`, guardando a transparência de `base`.

@@ -238,6 +238,9 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("view-sidebar-end-symbolic", r##"<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="#000" stroke-width="1.3"/><path d="M10 2.5v11" stroke="#000" stroke-width="1.3"/><path d="M11.5 5.2h1.2M11.5 7.2h1.2M11.5 9.2h1.2" stroke="#000" stroke-width="1.1" stroke-linecap="round"/>"##),
     ("view-sidebar-start-symbolic", r##"<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="#000" stroke-width="1.3"/><path d="M6 2.5v11" stroke="#000" stroke-width="1.3"/><path d="M3.3 5.2h1.2M3.3 7.2h1.2M3.3 9.2h1.2" stroke="#000" stroke-width="1.1" stroke-linecap="round"/>"##),
     // Mostrar o painel de baixo (terminal integrado).
+    // Visualização em colunas (Arquivos): o Adwaita não tem; sem ela, fora do tema do
+    // mide o botão mostrava a inicial do nome.
+    ("view-column-symbolic", r##"<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="#000" stroke-width="1.3"/><path d="M5.8 2.5v11M10.2 2.5v11" stroke="#000" stroke-width="1.3"/>"##),
     ("view-dual-symbolic", r##"<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="#000" stroke-width="1.3"/><path d="M1.5 9.5h13" stroke="#000" stroke-width="1.3"/>"##),
     // Terminal: janela com o prompt.
     ("utilities-terminal-symbolic", r##"<rect x="1.5" y="2.5" width="13" height="11" rx="2.2" fill="none" stroke="#000" stroke-width="1.3"/><path d="m4.3 6.2 2.2 1.8-2.2 1.8M8 10.6h3.5" fill="none" stroke="#000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>"##),
@@ -245,6 +248,12 @@ pub const SYMBOLS: &[(&str, &str)] = &[
     ("list-add-symbolic", r##"<path d="M8 2.5v11M2.5 8h11" stroke="#000" stroke-width="1.5" stroke-linecap="round"/>"##),
     // Fechar.
     ("window-close-symbolic", r##"<path d="m3.5 3.5 9 9m0-9-9 9" stroke="#000" stroke-width="1.5" stroke-linecap="round"/>"##),
+    // Encerrar processo: o "x" dentro do círculo (o botão do Monitor de Recursos).
+    ("process-stop-symbolic", r##"<circle cx="8" cy="8" r="6.4" fill="none" stroke="#000" stroke-width="1.4"/><path d="m5.6 5.6 4.8 4.8m0-4.8-4.8 4.8" stroke="#000" stroke-width="1.4" stroke-linecap="round"/>"##),
+    // Conversa (o painel do agente no Code): balão com a ponta embaixo e três pontos.
+    ("chat-symbolic", r##"<path d="M3.4 2.5h9.2a1.9 1.9 0 0 1 1.9 1.9v5.2a1.9 1.9 0 0 1-1.9 1.9H7.2l-3.2 2.6v-2.6h-.6a1.9 1.9 0 0 1-1.9-1.9V4.4a1.9 1.9 0 0 1 1.9-1.9z" fill="none" stroke="#000" stroke-width="1.3" stroke-linejoin="round"/><circle cx="5.3" cy="7" r=".9"/><circle cx="8" cy="7" r=".9"/><circle cx="10.7" cy="7" r=".9"/>"##),
+    // Informações: o "i" dentro do círculo.
+    ("dialog-information-symbolic", r##"<circle cx="8" cy="8" r="6.4" fill="none" stroke="#000" stroke-width="1.4"/><circle cx="8" cy="5" r=".95" fill="#000"/><path d="M8 7.3v4.4" stroke="#000" stroke-width="1.5" stroke-linecap="round"/>"##),
     // Desligar: o círculo aberto em cima com o traço.
     ("system-shutdown-symbolic", r##"<path d="M8 1.6v5.6" stroke="#000" stroke-width="1.5" stroke-linecap="round"/><path d="M4.7 3.9a5.3 5.3 0 1 0 6.6 0" fill="none" stroke="#000" stroke-width="1.5" stroke-linecap="round"/>"##),
     // Reiniciar: a volta com a ponta da seta.

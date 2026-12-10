@@ -3,7 +3,7 @@
 //! botões de ícone com dica (`tool_button`, `tool_group`), o ponteiro pedido pelo
 //! app (`set_cursor`) e as janelas filhas (`open_window`).
 
-use super::{color, fill_rounded, Paint, Response, Stroke, Ui, LIGHT_SIZE};
+use super::{color, fill_rounded, Response, Ui, LIGHT_SIZE};
 use crate::kit::app::Window;
 
 /// Forma do ponteiro pedida por um componente (`Ui::set_cursor`). Vale enquanto o
@@ -122,7 +122,8 @@ impl<'a> Ui<'a> {
         let t = self.ctx.theme.clone();
         self.ctx.glass_capable = true;
         if self.ctx.glass_enabled() {
-            crate::ui::draw::clear_rounded(self.canvas, rect.0, rect.1, rect.2, rect.3, radius);
+            // `paint_rounded_solid` já substitui o que havia por baixo (apagar antes era
+            // um preenchimento a mais do painel inteiro a cada quadro).
             crate::ui::draw::paint_rounded_solid(self.canvas, rect.0, rect.1, rect.2, rect.3, radius, t.sidebar_glass);
             self.ctx.glass.push((self.offset.0 + rect.0, self.offset.1 + rect.1, rect.2, rect.3, radius));
             true
@@ -165,7 +166,7 @@ impl<'a> Ui<'a> {
         let (x, y, w, h) = (area.0 - self.offset.0, area.1 - self.offset.1, area.2, area.3.max(1.0));
         let hi = max.min(w - 80.0).max(min);
         *left_width = left_width.clamp(min, hi);
-        let r = self.divider((x + *left_width - DIVIDER_HIT / 2.0, y, DIVIDER_HIT, h), true, left_width, min, hi, 1.0);
+        let r = self.divider((x, y, w, h), (x + *left_width - DIVIDER_HIT / 2.0, y, DIVIDER_HIT, h), true, left_width, min, hi, 1.0);
         let lw = *left_width;
         let t = self.ctx.theme.clone();
         fill_rounded(self.canvas, x + lw, y, 1.0, h, 0.0, color(t.line));
@@ -195,7 +196,7 @@ impl<'a> Ui<'a> {
         let hi = max.min(h - 60.0).max(min);
         *bottom_height = bottom_height.clamp(min, hi);
         let edge = y + h - *bottom_height;
-        let r = self.divider((x, edge - DIVIDER_HIT / 2.0, w, DIVIDER_HIT), false, bottom_height, min, hi, -1.0);
+        let r = self.divider((x, y, w, h), (x, edge - DIVIDER_HIT / 2.0, w, DIVIDER_HIT), false, bottom_height, min, hi, -1.0);
         let bh = *bottom_height;
         let edge = y + h - bh;
         let t = self.ctx.theme.clone();
@@ -219,7 +220,7 @@ impl<'a> Ui<'a> {
         let h = (self.visible.1 - y).max(1.0);
         let hi = max.min(w - 80.0).max(min);
         *width = width.clamp(min, hi);
-        let r = self.divider((x + *width - DIVIDER_HIT / 2.0, y, DIVIDER_HIT, h), true, width, min, hi, 1.0);
+        let r = self.divider((x, y, w, h), (x + *width - DIVIDER_HIT / 2.0, y, DIVIDER_HIT, h), true, width, min, hi, 1.0);
         let sw = *width;
         let tahoe = self.ctx.content_window;
         let inset = if tahoe { crate::kit::theme::INSET_FLOAT } else { 0.0 };
@@ -230,11 +231,7 @@ impl<'a> Ui<'a> {
         }
         self.glass_fill(panel, radius);
         let top = if tahoe {
-            if let Some(path) = crate::ui::draw::rounded_rect(panel.0 + 0.5, panel.1 + 0.5, panel.2 - 1.0, panel.3 - 1.0, radius - 0.5) {
-                let mut paint = Paint { anti_alias: true, ..Default::default() };
-                paint.set_color(color(if t.dark { [255, 255, 255, 34] } else { [0, 0, 0, 20] }));
-                self.canvas.stroke_path(&path, &paint, &Stroke { width: 1.0, ..Default::default() }, crate::ui::draw::tf(), None);
-            }
+            crate::ui::draw::stroke_rounded(self.canvas, panel.0 + 0.5, panel.1 + 0.5, panel.2 - 1.0, panel.3 - 1.0, radius - 0.5, 1.0, color(if t.dark { [255, 255, 255, 34] } else { [0, 0, 0, 20] }));
             self.window_controls(x + 20.0, y + (crate::kit::theme::TOOLBAR_HEIGHT - LIGHT_SIZE) / 2.0);
             y + crate::kit::theme::TOOLBAR_HEIGHT
         } else {
@@ -254,8 +251,13 @@ impl<'a> Ui<'a> {
 
     /// A divisória: a faixa `hit` pega o ponteiro, arrastar muda `value` (com `sign`
     /// +1 cresce para a direita/baixo, -1 para a esquerda/cima) entre `min` e `max`.
-    fn divider(&mut self, hit: (f32, f32, f32, f32), horizontal: bool, value: &mut f32, min: f32, max: f32, sign: f32) -> Response {
-        let id = self.ctx.id();
+    /// A identidade vem da área dividida `area` (que não muda ao arrastar), sem gastar
+    /// o número dos componentes seguintes: uma divisória que aparece ou some (o painel
+    /// de símbolos de um editor) não muda a identidade do campo de texto desenhado
+    /// depois, que perderia o foco do teclado.
+    #[allow(clippy::too_many_arguments)]
+    fn divider(&mut self, area: (f32, f32, f32, f32), hit: (f32, f32, f32, f32), horizontal: bool, value: &mut f32, min: f32, max: f32, sign: f32) -> Response {
+        let id = divider_id(area, horizontal);
         let mut r = self.interact(id, hit);
         let along = |p: (f32, f32)| if horizontal { p.0 } else { p.1 };
         let pointer = self.pointer();
@@ -339,4 +341,13 @@ impl<'a> Ui<'a> {
         }
         clicked
     }
+}
+
+/// Identidade de uma divisória pela área que ela divide e pela direção: fora da faixa
+/// do contador dos componentes (bit 62 ligado; as barras de rolagem usam o 63).
+fn divider_id(area: (f32, f32, f32, f32), horizontal: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (area.0.to_bits(), area.1.to_bits(), area.2.to_bits(), area.3.to_bits(), horizontal).hash(&mut h);
+    (h.finish() & ((1 << 62) - 1)) | (1 << 62)
 }

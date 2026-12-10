@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 mod panels;
+mod charts;
 pub use panels::{Cursor, Tool};
 
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
@@ -729,6 +730,10 @@ const LIGHT_COLORS: [[u8; 4]; 3] = [[255, 95, 87, 255], [254, 188, 46, 255], [40
 
 /// Tudo que os componentes compartilham num quadro.
 pub struct Ctx {
+    /// Imagens auxiliares das áreas com rolagem e recortes, guardadas para o próximo
+    /// quadro (criar uma imagem do tamanho da página a cada quadro custava uma boa parte
+    /// dele numa janela grande).
+    spare: Vec<Pixmap>,
     pub text: Text,
     pub theme: Theme,
     /// Tamanho novo pedido pelo app (`Ui::request_size`), e o mínimo.
@@ -795,6 +800,8 @@ pub struct Ctx {
     /// A janela está em tela cheia: os botões da janela somem (o compositor mostra a
     /// barra de título dele na faixa revelada no topo, como no Mac).
     pub fullscreen: bool,
+    /// Tela cheia pedida pelo app (`Ui::set_fullscreen`), feita depois do quadro.
+    pub fullscreen_request: Option<bool>,
     /// Janela de tamanho fixo (`Window::fixed_size`): minimizar e maximizar desativados.
     pub fixed_size: bool,
     /// Acorda a janela de outra thread (`Ui::waker`).
@@ -869,8 +876,31 @@ pub struct MainPass {
 }
 
 impl Ctx {
+    /// Uma imagem `w`x`h` da reserva (ou nova), transparente se `clear`.
+    fn take_pixmap(&mut self, w: u32, h: u32, clear: bool) -> Pixmap {
+        match self.spare.iter().position(|p| p.width() == w && p.height() == h) {
+            Some(i) => {
+                let mut p = self.spare.swap_remove(i);
+                if clear {
+                    p.data_mut().fill(0);
+                }
+                p
+            }
+            None => Pixmap::new(w.max(1), h.max(1)).unwrap_or_else(|| Pixmap::new(1, 1).unwrap()),
+        }
+    }
+
+    /// Devolve uma imagem auxiliar à reserva (no máximo algumas, as mais recentes).
+    fn give_back(&mut self, pixmap: Pixmap) {
+        if self.spare.len() >= 6 {
+            self.spare.remove(0);
+        }
+        self.spare.push(pixmap);
+    }
+
     pub fn new(theme: Theme) -> Self {
         Self {
+            spare: Vec::new(),
             text: Text::new(),
             theme,
             size_request: None,
@@ -905,6 +935,7 @@ impl Ctx {
             content_window: false,
             maximized: false,
             fullscreen: false,
+            fullscreen_request: None,
             fixed_size: false,
             waker: None,
             input_region: None,
@@ -1577,9 +1608,32 @@ impl<'a> Ui<'a> {
         self.ctx.maximized
     }
 
+    /// Desenha `body` com o tema ajustado por `adjust` e volta ao tema de antes, como o
+    /// "Tamanho do texto" do Finder (só a área do conteúdo muda).
+    pub fn with_theme(&mut self, adjust: impl FnOnce(&mut Theme), body: impl FnOnce(&mut Ui)) {
+        let saved = self.ctx.theme.clone();
+        adjust(&mut self.ctx.theme);
+        body(self);
+        self.ctx.theme = saved;
+    }
+
     /// A janela está em tela cheia.
     pub fn fullscreen(&self) -> bool {
         self.ctx.fullscreen
+    }
+
+    /// Pede ao compositor para pôr a janela em tela cheia (ou tirar dela), como o
+    /// `NSWindow.toggleFullScreen`: o player com F ou o duplo clique no vídeo.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        if on != self.ctx.fullscreen {
+            self.ctx.fullscreen_request = Some(on);
+        }
+    }
+
+    /// Entra ou sai da tela cheia.
+    pub fn toggle_fullscreen(&mut self) {
+        let on = !self.ctx.fullscreen;
+        self.set_fullscreen(on);
     }
 
     /// Janela modal (diálogo): escurece a janela e mostra um painel de vidro branco no
@@ -1749,7 +1803,7 @@ impl<'a> Ui<'a> {
         // painéis grandes continuam baratos.
         crate::ui::draw::soft_shadow(self.canvas, x, y, width, h, radius, 16.0, 6.0, 60);
         let veil = if glass { 178 } else if self.ctx.layer { 246 } else { 255 };
-        let [vr, vg, vb, _] = if self.ctx.theme.dark { self.ctx.theme.card } else { [248, 248, 250, 255] };
+        let [vr, vg, vb, _] = if self.ctx.theme.dark { self.ctx.theme.card } else { self.ctx.theme.tinted([248, 248, 250, 255]) };
         crate::ui::draw::paint_rounded_solid(self.canvas, x, y, width, h, radius, [vr, vg, vb, veil]);
         if let Some(path) = rounded_rect(x + 0.5, y + 0.5, width - 1.0, h - 1.0, radius) {
             let mut paint = Paint::default();
@@ -2137,7 +2191,7 @@ impl<'a> Ui<'a> {
             let clear = Paint { blend_mode: tiny_skia::BlendMode::Clear, anti_alias: true, ..Default::default() };
             overlay.fill_path(&path, &clear, FillRule::Winding, Transform::identity(), None);
         }
-        let veil = if t.dark { [40, 40, 44, 175] } else { [248, 248, 250, 165] };
+        let veil = t.tinted(if t.dark { [40, 40, 44, 175] } else { [248, 248, 250, 165] });
         fill_rounded(overlay, x, y0, w, h, radius, color(veil));
         outline(overlay, (x, y0, w, h), radius, if t.dark { [255, 255, 255, 30] } else { [0, 0, 0, 16] });
         let mut y = y0 + 5.0;
@@ -2575,8 +2629,11 @@ impl<'a> Ui<'a> {
 
     /// Começa um arrasto entre apps (só com o botão segurado): os arquivos vão como
     /// `text/uri-list` para quem receber (outro app, um site no navegador ou esta mesma
-    /// janela, que recebe em `input().dropped`). O `icon` segue o ponteiro, centrado.
-    /// Enquanto o arrasto dura, o ponteiro é do compositor: o botão é dado como solto.
+    /// janela, que recebe em `input().dropped`). O `icon` segue o ponteiro, centrado,
+    /// e vem em pixels da tela: pontos vezes [`crate::ui::draw::scale`] (como as
+    /// funções do `draw`, que já multiplicam pela escala); o compositor o mostra no
+    /// tamanho em pontos. Enquanto o arrasto dura, o ponteiro é do compositor: o botão
+    /// é dado como solto.
     pub fn start_drag(&mut self, paths: &[std::path::PathBuf], icon: Option<Pixmap>) {
         let uris = paths.iter().map(|p| crate::thumbnails::file_uri(p)).collect();
         self.ctx.drag_out = Some((uris, icon));
@@ -3416,7 +3473,7 @@ impl<'a> Ui<'a> {
         self.ctx.in_modal = true;
         let rect = self.glass_panel(x, y, width, super::theme::RADIUS_ITEM + 10.0, add);
         self.ctx.in_modal = false;
-        let fill = if t.dark { t.card } else { [248, 248, 250, 255] };
+        let fill = if t.dark { t.card } else { t.tinted([248, 248, 250, 255]) };
         crate::ui::draw::menu_arrow(self.canvas, anchor.0 + anchor.2 / 2.0, y, false, fill);
         self.ctx.memory.modal_rect = Some((self.offset.0 + rect.0, self.offset.1 + rect.1, rect.2, rect.3));
         self.ctx.memory.modal_drawn = true;
@@ -3603,7 +3660,9 @@ impl<'a> Ui<'a> {
         let t = self.ctx.theme.clone();
         // Com foco, o cursor pisca: o quadro é refeito na próxima troca do piscar (não a
         // cada 16 ms: um campo em foco redesenhava o app sem parar, até na tela de bloqueio).
-        self.wake_after(caret_wait());
+        if let Some(wait) = caret_wait() {
+            self.wake_after(wait);
+        }
         let edit = self.ctx.memory.edit;
         let cursor_x = self.measure(&value[..edit.cursor], t.font, FontWeight::Regular);
         let total = self.measure(value, t.font, FontWeight::Regular);
@@ -3987,7 +4046,13 @@ impl<'a> Ui<'a> {
         if r.hovered && self.ctx.input.pressed && !on_bar {
             self.ctx.memory.focus = Some(id);
             if let Some(at) = pointer_at(self, doc, &starts) {
-                doc.edit = Edit { cursor: at, anchor: Some(at) };
+                if self.ctx.input.alt {
+                    // Alt+clique: mais um cursor ali (ou tira o que já estava).
+                    doc.toggle_cursor(at);
+                } else {
+                    doc.collapse_cursors();
+                    doc.edit = Edit { cursor: at, anchor: Some(at) };
+                }
                 doc.goal_x = None;
             }
             self.ctx.repaint = true;
@@ -4002,7 +4067,7 @@ impl<'a> Ui<'a> {
             self.ctx.text_input = Some((rect.0 + self.offset.0, rect.1 + self.offset.1, rect.2, rect.3));
             doc.edit.clamp(&doc.text);
             let before = (doc.edit, doc.version);
-            if self.ctx.input.down && !self.ctx.input.pressed && self.ctx.memory.active == Some(id) {
+            if self.ctx.input.down && !self.ctx.input.pressed && self.ctx.memory.active == Some(id) && !self.ctx.input.alt {
                 if let Some(at) = pointer_at(self, doc, &starts) {
                     doc.edit.move_to(at, true);
                     moved = true;
@@ -4015,11 +4080,40 @@ impl<'a> Ui<'a> {
             let typed = std::mem::take(&mut self.ctx.input.text);
             doc.type_text(&typed);
             if let Some(pasted) = self.ctx.input.paste.take() {
-                doc.before_change(Change::Other);
-                doc.edit.insert(&mut doc.text, &pasted.replace("\r\n", "\n"));
+                doc.paste(&pasted);
                 moved = true;
             }
             for (key, ctrl, shift) in self.ctx.input.key_events() {
+                // Vários cursores: a tecla vale para todos (colunas em caracteres).
+                if doc.has_extra() {
+                    match key {
+                        Key::Enter => doc.newline(),
+                        Key::Tab => doc.type_text(look.indent),
+                        Key::Backspace | Key::Delete => {
+                            doc.before_change(Change::Deleting);
+                            doc.each_cursor(|e, t| {
+                                if key == Key::Backspace {
+                                    e.backspace(t, ctrl);
+                                } else {
+                                    e.delete(t, ctrl);
+                                }
+                            });
+                        }
+                        Key::Left => doc.each_cursor(|e, t| e.left(t, ctrl, shift)),
+                        Key::Right => doc.each_cursor(|e, t| e.right(t, ctrl, shift)),
+                        Key::Up => doc.move_cursors_vertical(false, shift),
+                        Key::Down => doc.move_cursors_vertical(true, shift),
+                        Key::Home | Key::End => doc.each_cursor(|e, t| {
+                            let start = t[..e.cursor].rfind('\n').map_or(0, |i| i + 1);
+                            let end = t[e.cursor..].find('\n').map_or(t.len(), |i| e.cursor + i);
+                            e.move_to(if key == Key::Home { start } else { end }, shift);
+                        }),
+                        _ => continue,
+                    }
+                    doc.goal_x = None;
+                    moved = true;
+                    continue;
+                }
                 starts = doc.line_starts();
                 let line = line_of(&starts, doc.edit.cursor);
                 // Coluna em pixels do cursor (para subir e descer mantendo a coluna).
@@ -4073,12 +4167,17 @@ impl<'a> Ui<'a> {
             for (i, shortcut) in std::mem::take(&mut self.ctx.input.shortcuts).into_iter().enumerate() {
                 let shift = shifts.get(i).copied().unwrap_or(self.ctx.input.shift);
                 match shortcut.as_str() {
-                    "a" => doc.edit = Edit::all(&doc.text),
-                    "c" => self.ctx.clipboard_out = doc.edit.selected(&doc.text).map(str::to_string),
+                    "a" => {
+                        doc.collapse_cursors();
+                        doc.edit = Edit::all(&doc.text);
+                    }
+                    "c" => self.ctx.clipboard_out = doc.selected_texts(),
                     "x" => {
-                        if let Some(cut) = doc.edit.selected(&doc.text).map(str::to_string) {
+                        if let Some(cut) = doc.selected_texts() {
                             doc.before_change(Change::Other);
-                            doc.edit.delete_selection(&mut doc.text);
+                            doc.each_cursor(|e, t| {
+                                e.delete_selection(t);
+                            });
                             self.ctx.clipboard_out = Some(cut);
                         }
                     }
@@ -4164,6 +4263,18 @@ impl<'a> Ui<'a> {
         let (w, h) = (clip_w.ceil().max(1.0) as u32, rect.3.ceil().max(1.0) as u32);
         let k = crate::ui::draw::scale();
         let selection = doc.edit.selection();
+        // Cursores extras: as seleções e, sem seleção, a posição (linha e x) do traço.
+        let extra_sel: Vec<(usize, usize)> = doc.extra.iter().filter_map(|e| e.selection()).collect();
+        let extra_carets: Vec<(usize, f32)> = doc
+            .extra
+            .iter()
+            .filter(|e| e.selection().is_none())
+            .map(|e| {
+                let line = line_of(&starts, e.cursor.min(doc.text.len()));
+                let at = e.cursor.min(doc.text.len());
+                (line, width(self, &doc.text[starts[line]..at]) + shift(starts[line], at, false))
+            })
+            .collect();
         // Só as cores e os sublinhados das linhas à vista (num arquivo grande, percorrer
         // todos a cada linha desenhada custava milissegundos por quadro).
         let shown = if first < last { (starts[first], line_end(&doc.text, &starts, last - 1)) } else { (0, 0) };
@@ -4177,6 +4288,7 @@ impl<'a> Ui<'a> {
             doc.text[shown.0..shown.1].hash(&mut hs);
             (first, last, w, h, k.to_bits(), size.to_bits(), sans, doc.scroll.to_bits(), doc.scroll_x.to_bits()).hash(&mut hs);
             (selection, cursor_line, cursor_x.to_bits(), focused, look.current_line).hash(&mut hs);
+            (&extra_sel, extra_carets.iter().map(|(l, x)| (*l, x.to_bits())).collect::<Vec<_>>()).hash(&mut hs);
             (pal.current_line, text_color, t.accent, t.text_secondary, t.danger).hash(&mut hs);
             (colors, underlines, &deco.trailing, deco.trailing_right).hash(&mut hs);
             for (at, iw, label) in &inlays {
@@ -4217,6 +4329,12 @@ impl<'a> Ui<'a> {
                     let trailing = has_trailing(line);
                     if look.current_line && focused && line == cursor_line && selection.is_none() {
                         fill_rounded(&mut clip, 0.0, y, w as f32, line_h, 0.0, color(pal.current_line.unwrap_or([ar, ag, ab, 14])));
+                    }
+                    for &(a, b) in extra_sel.iter().filter(|(a, b)| *a <= end && *b >= start) {
+                        let (sa, sb) = (a.max(start), b.min(end));
+                        let xa = width(self, &doc.text[start..sa]) + shift(start, sa, true);
+                        let xb = width(self, &doc.text[start..sb]) + shift(start, sb, false);
+                        fill_rounded(&mut clip, x0 + xa, y, xb - xa, line_h, 0.0, color([ar, ag, ab, 70]));
                     }
                     if let Some((a, b)) = selection.filter(|(a, b)| *a <= end && *b >= start && !(a == b)) {
                         let (sa, sb) = (a.max(start), b.min(end));
@@ -4296,6 +4414,12 @@ impl<'a> Ui<'a> {
                 if focused && selection.is_none() {
                     let y = pad + cursor_line as f32 * line_h - doc.scroll;
                     fill_rounded(&mut clip, cursor_x - doc.scroll_x, y + 3.0, 1.5, line_h - 6.0, 0.5, color(text_color));
+                }
+                if focused {
+                    for &(line, x) in &extra_carets {
+                        let y = pad + line as f32 * line_h - doc.scroll;
+                        fill_rounded(&mut clip, x - doc.scroll_x, y + 3.0, 1.5, line_h - 6.0, 0.5, color(text_color));
+                    }
                 }
                 clip
             }
@@ -4435,6 +4559,35 @@ impl<'a> Ui<'a> {
     /// Selecionado, ganha o vidro do mide atrás e o nome numa pílula na cor de destaque.
     pub fn tile(&mut self, image: Tile, label: &str, selected: bool, size: u32) -> Response {
         self.tile_wide(image, label, selected, size, size)
+    }
+
+    /// O próximo [`Ui::tile`] de `size` cairia fora da parte à vista? Quem põe muitos
+    /// ladrilhos (uma pasta com milhares de itens) pula o trabalho de preparar os que
+    /// não aparecem (nome, ícone, miniatura) e chama [`Ui::tile_skip`] no lugar.
+    pub fn tile_hidden(&self, size: u32) -> bool {
+        let (w, h) = (size as f32 + 44.0, size as f32 + 46.0);
+        let spacing = self.ctx.theme.spacing;
+        let (x, y) = match self.flow {
+            Flow::Wrap => {
+                let w = w.min(self.width);
+                if self.row_x > self.x && self.row_x + w > self.x + self.width {
+                    (self.x, self.cursor_y + self.row_h + spacing)
+                } else {
+                    (self.row_x, self.cursor_y)
+                }
+            }
+            Flow::Row => (self.row_x, self.cursor_y),
+            Flow::Column => (self.x, self.cursor_y),
+        };
+        !self.visible((x, y, w, h))
+    }
+
+    /// Ocupa o lugar de um [`Ui::tile`] de `size` sem desenhar (o ladrilho está fora da
+    /// parte à vista, ver [`Ui::tile_hidden`]): a grade continua no mesmo lugar.
+    pub fn tile_skip(&mut self, size: u32) -> Response {
+        let id = self.ctx.id();
+        let rect = self.alloc(Some(size as f32 + 44.0), size as f32 + 46.0);
+        self.interact(id, rect)
     }
 
     /// Ladrilho com área de imagem retangular (`iw` x `ih`), para miniaturas largas
@@ -4658,6 +4811,7 @@ impl<'a> Ui<'a> {
     pub fn clip(&mut self, rect: (f32, f32, f32, f32), add: impl FnOnce(&mut Ui)) {
         let (inner, _) = self.sub_area_from(rect.0, rect.1, rect.2, rect.3, rect.1, true, add);
         copy_back(&inner, self.canvas, crate::ui::draw::px(rect.0), crate::ui::draw::px(rect.1));
+        self.ctx.give_back(inner);
     }
 
     /// Cabeçalho de uma lista em colunas (como no Finder): "Nome" à esquerda e as
@@ -5137,13 +5291,15 @@ impl<'a> Ui<'a> {
         let cy = rect.1 + rect.3 / 2.0;
         fill_rounded(self.canvas, tx, cy - 2.0, tw, 4.0, 2.0, color(t.shade(40)));
         fill_rounded(self.canvas, tx, cy - 2.0, tw * k, 4.0, 2.0, color(t.accent));
+        // O botão em pontos, com a escala da tela (como a faixa, que o fill_rounded
+        // escala): sem ela, em 150% ele aparecia longe do deslizante, a 2/3 do lugar.
         if let Some(knob) = PathBuilder::from_circle(tx + tw * k, cy, 6.0) {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             paint.set_color(color([255, 255, 255, 255]));
-            self.canvas.fill_path(&knob, &paint, FillRule::Winding, Transform::identity(), None);
+            self.canvas.fill_path(&knob, &paint, FillRule::Winding, crate::ui::draw::tf(), None);
             paint.set_color(color(t.shade(70)));
-            self.canvas.stroke_path(&knob, &paint, &tiny_skia::Stroke { width: 1.0, ..Default::default() }, Transform::identity(), None);
+            self.canvas.stroke_path(&knob, &paint, &tiny_skia::Stroke { width: 1.0, ..Default::default() }, crate::ui::draw::tf(), None);
         }
         r
     }
@@ -5209,9 +5365,13 @@ impl<'a> Ui<'a> {
     fn sub_area_from(&mut self, x: f32, top: f32, width: f32, height: f32, start: f32, copy: bool, add: impl FnOnce(&mut Ui)) -> (Pixmap, f32) {
         let h = height.clamp(1.0, 16384.0) as u32;
         let k = crate::ui::draw::scale();
-        let mut canvas = Pixmap::new((width.max(1.0) * k).ceil() as u32, (h as f32 * k).ceil() as u32).unwrap_or_else(|| Pixmap::new(1, 1).unwrap());
+        let (cw, ch) = ((width.max(1.0) * k).ceil() as u32, (h as f32 * k).ceil() as u32);
+        // Copiando a área inteira de dentro da imagem de cima, não precisa limpar antes.
+        let (px0, py0) = (crate::ui::draw::px(x), crate::ui::draw::px(top));
+        let inside = px0 >= 0 && py0 >= 0 && px0 as u32 + cw <= self.canvas.width() && py0 as u32 + ch <= self.canvas.height();
+        let mut canvas = self.ctx.take_pixmap(cw, ch, !(copy && inside));
         if copy {
-            copy_pixels(self.canvas, crate::ui::draw::px(x), crate::ui::draw::px(top), &mut canvas, 0, 0);
+            copy_pixels(self.canvas, px0, py0, &mut canvas, 0, 0);
         }
         let first = start - top;
         let used = {
@@ -5465,6 +5625,7 @@ impl<'a> Ui<'a> {
             scroll = 0.0;
         }
         copy_back(&inner, self.canvas, crate::ui::draw::px(x + pad), crate::ui::draw::px(y0));
+        self.ctx.give_back(inner);
         self.scrollbar_draw(&bar, scroll);
         self.ctx.memory.scroll.insert(id, scroll);
         self.cursor_y = y0 + h;
@@ -5855,11 +6016,7 @@ fn capsule(canvas: &mut Pixmap, rect: (f32, f32, f32, f32), t: &Theme) {
     fill_rounded(canvas, x - 0.5, y + 1.0, w + 1.0, h + 1.0, r + 0.5, color(t.shade(if t.dark { 40 } else { 10 })));
     let fill = if t.dark { [58, 58, 62, 235] } else { [255, 255, 255, 235] };
     fill_rounded(canvas, x, y, w, h, r, color(fill));
-    if let Some(path) = crate::ui::draw::rounded_rect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5) {
-        let mut paint = Paint { anti_alias: true, ..Default::default() };
-        paint.set_color(color(if t.dark { [255, 255, 255, 30] } else { [0, 0, 0, 18] }));
-        canvas.stroke_path(&path, &paint, &Stroke { width: 1.0, ..Default::default() }, crate::ui::draw::tf(), None);
-    }
+    crate::ui::draw::stroke_rounded(canvas, x + 0.5, y + 0.5, w - 1.0, h - 1.0, r - 0.5, 1.0, color(if t.dark { [255, 255, 255, 30] } else { [0, 0, 0, 18] }));
 }
 
 /// Pontilhado de `x0` a `x1` na altura `y` (o sublinhado dos erros): pontos redondos de
@@ -5911,6 +6068,18 @@ fn copy_back(inner: &Pixmap, dst: &mut Pixmap, x: i32, y: i32) {
 #[cfg(test)]
 mod tests {
     use super::toward_panel;
+
+    #[test]
+    fn cursor_para_de_piscar_sem_uso() {
+        use super::{caret_on, caret_wait, note_input, now_ms, BLINK_TIMEOUT_MS, LAST_INPUT_MS};
+        use std::sync::atomic::Ordering;
+        note_input();
+        assert!(caret_wait().is_some_and(|w| w <= std::time::Duration::from_millis(501)));
+        LAST_INPUT_MS.store(now_ms() - BLINK_TIMEOUT_MS - 1, Ordering::Relaxed);
+        assert!(caret_wait().is_none(), "sem uso, nada de quadros para piscar");
+        assert!(caret_on(), "parado, o cursor fica aceso");
+        note_input();
+    }
 
     #[test]
     fn triangulo_seguro_do_submenu() {
@@ -6590,17 +6759,52 @@ impl FocusAnim {
         if elapsed < Self::SOLID_MS {
             return Some(std::time::Duration::from_secs_f32((Self::SOLID_MS - elapsed) / 1000.0));
         }
-        Some(caret_wait())
+        caret_wait()
     }
 }
 
-/// Até a próxima troca do cursor que pisca (aceso/apagado a cada meio segundo).
-fn caret_wait() -> std::time::Duration {
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    std::time::Duration::from_millis((500 - (ms % 500) as u64).max(1) + 1)
+/// Depois deste tempo sem teclado nem ponteiro, o cursor de texto para de piscar e fica
+/// aceso (como o `gtk-cursor-blink-timeout` do GTK): um campo com foco esquecido aberto
+/// (a senha da tela de bloqueio, com a tela apagada) não redesenha o app duas vezes por
+/// segundo para sempre.
+const BLINK_TIMEOUT_MS: u64 = 10_000;
+
+/// Hora (ms desde 1970) da última tecla, clique ou movimento do ponteiro; 0 = ainda nada.
+static LAST_INPUT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Cursor de texto aceso: pisca a cada meio segundo, como nos campos do sistema.
+/// O usuário mexeu (tecla, ponteiro): o cursor volta a piscar.
+pub(crate) fn note_input() {
+    LAST_INPUT_MS.store(now_ms(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Quanto falta para o cursor parar de piscar (`None` = já parou). A contagem começa no
+/// primeiro uso, se nada foi tocado ainda.
+fn blink_left(now: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    let mut last = LAST_INPUT_MS.load(Ordering::Relaxed);
+    if last == 0 {
+        LAST_INPUT_MS.store(now, Ordering::Relaxed);
+        last = now;
+    }
+    (last + BLINK_TIMEOUT_MS).checked_sub(now).filter(|left| *left > 0)
+}
+
+/// Até a próxima troca do cursor que pisca (aceso/apagado a cada meio segundo), ou até
+/// ele parar de piscar; `None` quando ele já parou (aceso, sem quadros novos).
+fn caret_wait() -> Option<std::time::Duration> {
+    let now = now_ms();
+    let left = blink_left(now)?;
+    let toggle = (500 - now % 500).max(1);
+    Some(std::time::Duration::from_millis(toggle.min(left) + 1))
+}
+
+/// Cursor de texto aceso: pisca a cada meio segundo, como nos campos do sistema, e fica
+/// aceso depois de um tempo sem uso.
 fn caret_on() -> bool {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(true, |d| (d.as_millis() / 500) % 2 == 0)
+    let now = now_ms();
+    blink_left(now).is_none() || (now / 500) % 2 == 0
 }

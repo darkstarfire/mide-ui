@@ -116,6 +116,9 @@ pub struct Window {
     pub theme: Theme,
     /// O tema foi escolhido pelo app (`Window::theme`): não segue o claro/escuro do sistema.
     pub theme_fixed: bool,
+    /// Ajuste por cima do tema do sistema (`Window::theme_adjust`): o app segue o claro,
+    /// o escuro e a cor de destaque e só muda o que precisa (a mesa: nomes brancos).
+    pub theme_adjust: Option<fn(&mut Theme)>,
     /// Camada por cima de tudo (`Window::overlay`), em vez de janela comum.
     pub overlay: Option<String>,
     /// Camada de fundo, atrás das janelas (`Window::desktop`).
@@ -151,6 +154,7 @@ impl Window {
             min_size: (360, 240),
             theme: Theme::system(),
             theme_fixed: false,
+            theme_adjust: None,
             overlay: None,
             desktop: false,
             dropdown: false,
@@ -289,6 +293,15 @@ impl Window {
     pub fn theme(mut self, theme: Theme) -> Self {
         self.theme = theme;
         self.theme_fixed = true;
+        self
+    }
+
+    /// Segue o tema do sistema (claro, escuro, cor de destaque, interface na cor) com
+    /// um ajuste do app por cima, refeito a cada troca de tema.
+    pub fn theme_adjust(mut self, adjust: fn(&mut Theme)) -> Self {
+        adjust(&mut self.theme);
+        self.theme_adjust = Some(adjust);
+        self.theme_fixed = false;
         self
     }
 }
@@ -439,6 +452,7 @@ pub fn run(window: Window, app: impl App + 'static) -> Result<(), Box<dyn Error>
         tick_at: std::time::Instant::now(),
         app_id: window.app_id.clone(),
         last_frame: None,
+        spare_frame: None,
         pointer: None,
         conn: conn.clone(),
         cursor_applied: Cursor::Default,
@@ -463,6 +477,7 @@ pub fn run(window: Window, app: impl App + 'static) -> Result<(), Box<dyn Error>
             ctx
         },
         follow_theme: !window.theme_fixed,
+        theme_adjust: window.theme_adjust,
         native_scale: window.native_scale,
         scale: 1.0,
         viewport,
@@ -575,8 +590,18 @@ fn on_tick(runner: &mut Runner) -> TimeoutAction {
     // Claro/escuro trocado nas Configurações: o app muda na hora.
     if runner.follow_theme {
         // Claro/escuro ou cor de destaque trocados: o app muda na hora.
-        let fresh = if check { Some(Theme::system()) } else { None };
-        if let Some(theme) = fresh.filter(|t| t.dark != runner.ctx.theme.dark || t.accent != runner.ctx.theme.accent) {
+        let fresh = if check {
+            let mut t = Theme::system();
+            if let Some(adjust) = runner.theme_adjust {
+                adjust(&mut t);
+            }
+            Some(t)
+        } else {
+            None
+        };
+        // Também a interface na cor de destaque ligada ou desligada (a cor muda sem o
+        // destaque mudar).
+        if let Some(theme) = fresh.filter(|t| t.dark != runner.ctx.theme.dark || t.accent != runner.ctx.theme.accent || t.tint != runner.ctx.theme.tint) {
             runner.ctx.theme = theme;
             runner.last_frame = None;
             runner.dirty = true;
@@ -674,7 +699,7 @@ struct Runner {
     press_serial: u32,
     /// Arrasto que esta janela começou: a origem, os endereços e o ícone (superfície e
     /// a imagem, que precisa viver até o fim).
-    drag: Option<(DragSource, Vec<String>, Option<(wl_surface::WlSurface, smithay_client_toolkit::shm::slot::Buffer)>)>,
+    drag: Option<(DragSource, Vec<String>, Option<(wl_surface::WlSurface, smithay_client_toolkit::shm::slot::Buffer, Option<WpViewport>)>)>,
     qh: QueueHandle<Runner>,
     loop_handle: LoopHandle<'static, Runner>,
     registry_state: RegistryState,
@@ -694,6 +719,8 @@ struct Runner {
     tick_at: std::time::Instant,
     /// Segue o tema do sistema (verificado uma vez por segundo).
     follow_theme: bool,
+    /// Ajuste do app por cima do tema do sistema (`Window::theme_adjust`).
+    theme_adjust: Option<fn(&mut Theme)>,
     /// Desenha na escala da tela (`Window::native_scale`), a escala atual (pixels por
     /// ponto) e os objetos do viewporter e da escala fracionária.
     native_scale: bool,
@@ -703,6 +730,10 @@ struct Runner {
     app_id: String,
     /// Último quadro enviado (para não reenviar um igual).
     last_frame: Option<Pixmap>,
+    /// Imagem de um quadro anterior, reaproveitada no próximo: criar uma imagem da janela
+    /// inteira a cada quadro (memória nova, zerada página a página) custava mais que
+    /// limpar a que já existe.
+    spare_frame: Option<Pixmap>,
     /// O ponteiro, com a forma pedida pelos componentes (`Ui::set_cursor`): pelo
     /// `wp_cursor_shape` quando o compositor tem, senão pelo tema de cursores.
     pointer: Option<ThemedPointer>,
@@ -922,10 +953,19 @@ impl Runner {
         let mut pixmap = None;
         // Imagem em pixels (tamanho em pontos vezes a escala); o layout continua em pontos.
         crate::ui::draw::set_scale(self.scale);
+        // Medidas do quadro (no log de depuração): quantas passadas e o tempo do `view`.
+        let mut passes = 0;
+        let mut view_time = std::time::Duration::ZERO;
         for _ in 0..2 {
+            passes += 1;
+            let view_start = std::time::Instant::now();
             // Medido a cada passada: o app pode ter pedido outro tamanho na anterior.
             let (pw, ph) = self.physical_size();
-            let Some(mut canvas) = Pixmap::new(pw, ph) else {
+            let reused = self.spare_frame.take().filter(|p| p.width() == pw && p.height() == ph).map(|mut p| {
+                p.data_mut().fill(0);
+                p
+            });
+            let Some(mut canvas) = reused.or_else(|| Pixmap::new(pw, ph)) else {
                 return;
             };
             self.ctx.begin_frame();
@@ -952,8 +992,13 @@ impl Runner {
             }
             // Menus de contexto ficam por cima de tudo.
             self.ctx.paint_overlay(&mut canvas);
+            view_time += view_start.elapsed();
             // Escolha num menu da barra da janela: os do menu "Janela" são da janela; o
             // resto vai ao app no próximo quadro (como os da barra superior).
+            // Tela cheia pedida pelo app (`Ui::set_fullscreen`).
+            if let (Some(on), Shell::Xdg(xdg)) = (self.ctx.fullscreen_request.take(), &self.shell) {
+                if on { xdg.set_fullscreen(None) } else { xdg.unset_fullscreen() }
+            }
             if let Some(action) = window_menu {
                 match (action.as_str(), &self.shell) {
                     (super::menubar::MINIMIZE, Shell::Xdg(xdg)) => xdg.set_minimized(),
@@ -1058,12 +1103,14 @@ impl Runner {
             layer.set_keyboard_interactivity(if raised { KeyboardInteractivity::Exclusive } else { KeyboardInteractivity::OnDemand });
             layer.commit();
         }
+        let menus_start = std::time::Instant::now();
         let groups = self.app.menu_bar();
         match &mut self.menus {
             Some(menus) => menus.update(groups),
             None if !groups.is_empty() => self.menus = super::menubar::Published::start(groups, self.ctx.waker.clone()),
             None => {}
         }
+        let menus_time = menus_start.elapsed();
         let Some(pixmap) = pixmap else {
             return;
         };
@@ -1100,13 +1147,19 @@ impl Runner {
         // Quadro igual ao último enviado (por exemplo, um quadro agendado sem mudança):
         // não manda de novo, para o compositor não refazer o que está atrás (vidro).
         if self.last_frame.as_ref().is_some_and(|last| last.width() == w && last.height() == h && last.data() == pixmap.data()) {
+            self.spare_frame = Some(pixmap);
             return;
         }
         let Ok((buffer, canvas)) = self.pool.create_buffer(w as i32, h as i32, w as i32 * 4, wl_shm::Format::Argb8888) else {
             return;
         };
         to_argb8888(&pixmap, canvas);
-        tracing::debug!("quadro do app: {:.2} ms", start.elapsed().as_secs_f32() * 1000.0);
+        tracing::debug!(
+            "quadro do app: {:.2} ms (passadas {passes}, view {:.2} ms, menus {:.2} ms)",
+            start.elapsed().as_secs_f32() * 1000.0,
+            view_time.as_secs_f32() * 1000.0,
+            menus_time.as_secs_f32() * 1000.0
+        );
         let surface = self.shell.wl_surface();
         // Só onde o app desenha recebe cliques (`Ui::input_area`).
         match self.ctx.input_region.take() {
@@ -1131,7 +1184,7 @@ impl Runner {
         if buffer.attach_to(surface).is_ok() {
             self.shell.commit();
         }
-        self.last_frame = Some(pixmap);
+        self.spare_frame = self.last_frame.replace(pixmap);
     }
 }
 
@@ -1998,6 +2051,7 @@ impl SeatHandler for Runner {
 impl PointerHandler for Runner {
     fn pointer_frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_pointer::WlPointer, events: &[PointerEvent]) {
         const BTN_LEFT: u32 = 0x110;
+        super::ui::note_input();
         for event in events {
             // Onde a superfície do evento começa no desktop: a principal ou a camada de
             // outra tela (`Window::on_every_output`); uma janela filha tem a própria
@@ -2119,6 +2173,7 @@ impl KeyboardHandler for Runner {
 
 impl Runner {
     fn key(&mut self, event: KeyEvent) {
+        super::ui::note_input();
         let (ctx, dirty) = self.keyboard_ctx();
         *dirty = true;
         let input = &mut ctx.input;
@@ -2252,13 +2307,13 @@ const DRAG_MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
 impl Runner {
     /// Começa o arrasto pedido pelo app (`Ui::start_drag`) com o serial do clique.
     fn start_drag(&mut self) {
-        let mut from = self.ctx.drag_out.take().map(|d| (self.shell.wl_surface().clone(), d));
+        let mut from = self.ctx.drag_out.take().map(|d| (self.shell.wl_surface().clone(), d, self.scale));
         for child in &mut self.children {
             if let Some(d) = child.ctx.drag_out.take() {
-                from = Some((child.xdg.wl_surface().clone(), d));
+                from = Some((child.xdg.wl_surface().clone(), d, child.scale));
             }
         }
-        let Some((from_surface, (uris, icon))) = from else {
+        let Some((from_surface, (uris, icon), scale)) = from else {
             return;
         };
         let (Some(manager), Some(device)) = (&self.data_devices, &self.data_device) else {
@@ -2271,8 +2326,28 @@ impl Runner {
             to_argb8888(&pixmap, canvas);
             let surface = self.compositor.create_surface(&self.qh);
             use smithay_client_toolkit::reexports::client::Proxy;
+            // A imagem vem em pixels da tela (pontos vezes a escala da janela): o
+            // compositor a mostra no tamanho em pontos, sem ampliar (nítida em 125, 150 e
+            // 200%). Com o viewporter, qualquer escala; sem ele, a escala inteira.
+            let k = scale.max(1.0);
+            let (lw, lh) = ((w as f32 / k).round().max(1.0) as i32, (h as f32 / k).round().max(1.0) as i32);
+            let viewport = if k > 1.0 {
+                match &self.viewporter {
+                    Some(viewporter) => {
+                        let viewport = viewporter.get_viewport(&surface, &self.qh, ());
+                        viewport.set_destination(lw, lh);
+                        Some(viewport)
+                    }
+                    None => {
+                        surface.set_buffer_scale(k.round() as i32);
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             // Ícone centrado no ponteiro (antes da versão 5, pelo próprio `attach`).
-            let (dx, dy) = (-(w as i32) / 2, -(h as i32) / 2);
+            let (dx, dy) = (-lw / 2, -lh / 2);
             if surface.version() >= 5 {
                 buffer.attach_to(&surface).ok()?;
                 surface.offset(dx, dy);
@@ -2281,9 +2356,9 @@ impl Runner {
             }
             surface.damage_buffer(0, 0, w as i32, h as i32);
             surface.commit();
-            Some((surface, buffer))
+            Some((surface, buffer, viewport))
         });
-        source.start_drag(device, &from_surface, icon.as_ref().map(|(s, _)| s), self.press_serial);
+        source.start_drag(device, &from_surface, icon.as_ref().map(|(s, _, _)| s), self.press_serial);
         tracing::debug!("arrasto entre apps: {} item(ns)", uris.len());
         // O compositor fica com o ponteiro até soltar: para o app, o botão foi solto.
         let window = self.window_of(&from_surface).flatten();
@@ -2295,7 +2370,10 @@ impl Runner {
 
     fn end_drag(&mut self, source: &WlDataSource) {
         if self.drag.as_ref().is_some_and(|(d, _, _)| d.inner() == source) {
-            if let Some((_, _, Some((surface, _)))) = self.drag.take() {
+            if let Some((_, _, Some((surface, _, viewport)))) = self.drag.take() {
+                if let Some(viewport) = viewport {
+                    viewport.destroy();
+                }
                 surface.destroy();
             }
             self.ctx.input.drag_ended = true;
