@@ -76,7 +76,7 @@ pub struct AppearanceInfo {
 pub fn appearance_query() -> Option<AppearanceInfo> {
     let frame = serde_json::json!({
         "version": 1u32,
-        "op": "appearance_query",
+        "message": { "op": "appearance_query" },
     });
     let reply: AppearanceReply = ask_compositor_json(&frame)?;
     match reply.op.as_str() {
@@ -177,8 +177,7 @@ impl Glass {
             .collect();
         let frame = serde_json::json!({
             "version": 1u32,
-            "op": "glass_regions",
-            "args": { "namespace": namespace, "regions": regions },
+            "message": { "op": "glass_regions", "args": { "namespace": namespace, "regions": regions } },
         });
         let command = serde_json::to_string(&frame).unwrap_or_else(|_| {
             // Fallback para o comando legado se a serialização falhar.
