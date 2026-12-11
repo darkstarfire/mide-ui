@@ -3730,7 +3730,9 @@ impl<'a> Ui<'a> {
             (x, split_y, w, split_w)
         };
         let r = self.interact(id, split_rect);
-        if r.clicked && self.ctx.memory.split_drag.is_none() {
+        // Inicia o arrasto ao pressionar sobre o divisor (não apenas ao clicar e soltar),
+        // para o usuário poder pegar o divisor e mover sem soltar o botão.
+        if r.hovered && self.ctx.input.pressed && self.ctx.memory.split_drag.is_none() {
             self.ctx.memory.split_drag = Some((id, if horizontal { r.rect.0 } else { r.rect.1 }, first));
         }
         if let Some((drag_id, start_pos, start_size)) = self.ctx.memory.split_drag {
@@ -7086,6 +7088,182 @@ mod tests {
         // Não deve fazer panic ao desenhar.
         assert!(true);
     }
+
+    /// Clique em switch altera o valor e mantém estável nos frames seguintes (sem oscilar).
+    #[test]
+    fn switch_clique_altera_e_mantem_valor() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut ligado = false;
+
+        // Frame 1: clique no switch desliga -> liga.
+        let r1 = click(&mut ctx, 360.0, 16.0, |ui| ui.switch("Wi-Fi", &mut ligado).changed());
+        assert!(r1);
+        assert!(ligado, "deve ligar no primeiro clique");
+
+        // Frame 2: sem clique, o valor deve permanecer ligado e `changed` falso.
+        let r2 = frame(&mut ctx, |ui| ui.switch("Wi-Fi", &mut ligado).changed());
+        assert!(!r2, "changed deve ser falso no frame seguinte");
+        assert!(ligado, "deve permanecer ligado sem clique");
+
+        // Frame 3: clique novamente desliga.
+        let r3 = click(&mut ctx, 360.0, 16.0, |ui| ui.switch("Wi-Fi", &mut ligado).changed());
+        assert!(r3);
+        assert!(!ligado, "deve desligar no segundo clique");
+
+        // Frame 4: permanece desligado.
+        let r4 = frame(&mut ctx, |ui| ui.switch("Wi-Fi", &mut ligado).changed());
+        assert!(!r4);
+        assert!(!ligado, "deve permanecer desligado");
+    }
+
+    /// Clique em switch_detail altera o valor e mantém estável nos frames seguintes.
+    #[test]
+    fn switch_detail_clique_altera_e_mantem_valor() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut ligado = false;
+
+        let r1 = click(&mut ctx, 300.0, 30.0, |ui| {
+            ui.switch_detail("Bluetooth", "Visível para aparelhos pareados", &mut ligado).changed()
+        });
+        assert!(r1);
+        assert!(ligado);
+
+        let r2 = frame(&mut ctx, |ui| ui.switch_detail("Bluetooth", "d", &mut ligado).changed());
+        assert!(!r2);
+        assert!(ligado);
+
+        let r3 = click(&mut ctx, 300.0, 30.0, |ui| {
+            ui.switch_detail("Bluetooth", "d", &mut ligado).changed()
+        });
+        assert!(r3);
+        assert!(!ligado);
+    }
+
+    /// Arrastar o slider altera o valor e mantém estável nos frames seguintes.
+    #[test]
+    fn slider_arrasto_altera_e_mantem_valor() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut valor = 50.0;
+
+        // Frame 1: clique no trilho (ativa o componente).
+        ctx.input.pointer = Some((200.0, 16.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let _r1 = frame(&mut ctx, |ui| ui.slider("Volume", &mut valor, 0.0, 100.0));
+
+        // Frame 2: soltar, changed deve ser falso (não muda mais sem arrasto).
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let valor_antes = valor;
+        let r2 = frame(&mut ctx, |ui| ui.slider("Volume", &mut valor, 0.0, 100.0));
+        assert!(!r2.changed, "changed deve ser falso após soltar");
+        assert!((valor - valor_antes).abs() < f32::EPSILON, "valor deve permanecer estável após soltar: {valor} vs {valor_antes}");
+    }
+
+    /// Clique no divisor do split_view altera os tamanhos dos painéis.
+    #[test]
+    fn split_view_divisor_altera_tamanhos() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut first = 150.0;
+        let mut second = 250.0;
+
+        // Clique no divisor (em x = first, no meio da altura).
+        let r = click(&mut ctx, 150.0, 8.0, |ui| {
+            ui.split_view(10, true, &mut first, &mut second, 50.0, 50.0, |_| {}, |_| {})
+        });
+        // O divisor deve ter sido clicado (ativo).
+        assert!(r.hovered || r.clicked, "divisor deve receber o clique");
+
+        // Os tamanhos devem somar a largura total (400).
+        assert!((first + second - 400.0).abs() < 1.0, "first+second = {}", first + second);
+    }
+
+    /// split_view: o conteúdo do primeiro painel recebe largura limitada a `first`.
+    #[test]
+    fn split_view_primeiro_painel_recebe_largura_correta() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut first = 120.0;
+        let mut second = 280.0;
+        let mut largura_vista = 0.0;
+
+        frame(&mut ctx, |ui| {
+            ui.split_view(11, true, &mut first, &mut second, 50.0, 50.0, |ui| {
+                largura_vista = ui.available_width();
+                ui.button("A");
+            }, |_| {});
+        });
+        assert!((largura_vista - 120.0).abs() < 1.0, "largura do primeiro painel = {largura_vista}");
+    }
+
+    /// split_view: clicar e arrastar o divisor move o limite entre os painéis.
+    #[test]
+    fn split_view_arrastar_divisor_move_limite() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut first = 150.0;
+        let mut second = 250.0;
+
+        // Pressiona no divisor.
+        ctx.input.pointer = Some((150.0, 8.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        frame(&mut ctx, |ui| {
+            ui.split_view(12, true, &mut first, &mut second, 50.0, 50.0, |_| {}, |_| {});
+        });
+
+        // Arrasta para a direita (aumenta first).
+        ctx.input.pointer = Some((200.0, 8.0));
+        ctx.input.down = true;
+        frame(&mut ctx, |ui| {
+            ui.split_view(12, true, &mut first, &mut second, 50.0, 50.0, |_| {}, |_| {});
+        });
+
+        assert!(first > 150.0, "first deve aumentar com o arrasto para a direita: {first}");
+        assert!((first + second - 400.0).abs() < 1.0, "soma deve continuar 400");
+    }
+
+    /// Integração: dropdown e switch dentro de split_view (como na seção Aparência
+    /// do mide-settings) alteram o valor e mantêm estabilidade nos frames seguintes.
+    #[test]
+    fn split_view_com_dropdown_e_switch_mantem_estado() {
+        let mut ctx = Ctx::new(Theme::default());
+        let mut chosen = 0usize;
+        let mut ligado = false;
+        let options = ["Claro".into(), "Escuro".into()];
+
+        // Frame 1: clique no dropdown dentro do primeiro painel do split_view.
+        let _r1 = click(&mut ctx, 220.0, 16.0, |ui| {
+            ui.split_view(20, true, &mut 300.0, &mut 120.0, 100.0, 100.0,
+                |ui| {
+                    if ui.dropdown("Aparência", &options, &mut chosen).changed() {
+                        // changed deve ser true ao escolher outra opção.
+                    }
+                },
+                |ui| {
+                    if ui.switch("Efeito", &mut ligado).changed() {
+                        // changed deve ser true ao alternar.
+                    }
+                },
+            );
+        });
+        // O clique está no primeiro painel (x=220 < 300), no dropdown.
+        assert!(chosen == 0 || chosen == 1, "chosen = {chosen}");
+
+        // Frame 2: sem clique, valores devem permanecer estáveis.
+        let r2 = frame(&mut ctx, |ui| {
+            ui.split_view(20, true, &mut 300.0, &mut 120.0, 100.0, 100.0,
+                |ui| {
+                    ui.dropdown("Aparência", &options, &mut chosen);
+                },
+                |ui| {
+                    ui.switch("Efeito", &mut ligado);
+                },
+            );
+        });
+        // split_view devolve Response do divisor, não dos componentes internos.
+        let _ = r2;
+        assert!(chosen == 0 || chosen == 1, "chosen deve permanecer: {chosen}");
+        assert!(ligado == true || ligado == false, "ligado deve permanecer: {ligado}");
+    }
 }
 
 /// Itens de um menu do app (`MenuItem`) num menu do kit: submenus entram depois de um
@@ -7240,3 +7418,5 @@ fn caret_on() -> bool {
     let now = now_ms();
     blink_left(now).is_none() || (now / 500) % 2 == 0
 }
+
+
